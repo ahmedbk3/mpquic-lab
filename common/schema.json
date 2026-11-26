@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Agent message, schema v1.0",
+  "description": "Built from report section 5.1 (tables 5.1 and 5.2) and annex B. The report gives these tables and the 9 example messages of annex B (all of them validate against this file, see agents/l2/tests/annex_b_examples.json) but no separate schema.json file. If the S2 owner has one, replace this file (same path) and re-run the tests.",
+  "type": "object",
+  "required": ["schema_version", "msg_type", "msg_id", "sender", "timestamp", "ttl_ms", "in_reply_to", "payload"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "msg_type": {
+      "enum": ["PATH_STATE", "RISK", "ADMISSIBLE_PATHS", "PROPOSAL", "VERDICT",
+               "EXEC_REPORT", "EVENT", "PARAMS_UPDATE", "HEARTBEAT"]
+    },
+    "msg_id": { "type": "string", "pattern": "^(L[1-6]|R1|RELAIS)-[0-9]{6,}$" },
+    "sender": { "enum": ["L1", "L2", "L3", "L4", "L5", "L6", "R1", "RELAIS"] },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "ttl_ms": { "type": ["integer", "null"], "minimum": 1 },
+    "in_reply_to": { "type": ["string", "null"] },
+    "payload": {
+      "type": "object",
+      "required": ["path_id", "rtt", "loss", "bandwidth", "risk", "confidence", "severity", "decision"],
+      "properties": {
+        "path_id": { "type": ["integer", "null"], "minimum": 0 },
+        "rtt": { "type": ["number", "null"], "minimum": 0 },
+        "loss": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "bandwidth": { "type": ["number", "null"], "minimum": 0 },
+        "risk": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "severity": { "enum": ["low", "medium", "high", null] },
+        "decision": { "enum": ["prefer", "normal", "degrade", "remove", null] }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "msg_type": { "const": "PATH_STATE" } }, "required": ["msg_type"] },
+      "then": {
+        "properties": {
+          "sender": { "const": "L2" },
+          "payload": {
+            "required": ["jitter", "available"],
+            "properties": {
+              "jitter": { "type": ["number", "null"], "minimum": 0 },
+              "available": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "msg_type": { "const": "EVENT" } }, "required": ["msg_type"] },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["event", "context"],
+            "properties": {
+              "event": { "type": "string" },
+              "context": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

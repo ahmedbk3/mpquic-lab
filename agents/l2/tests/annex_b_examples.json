@@ -1,0 +1,227 @@
+[
+ {
+  "schema_version": "1.0",
+  "msg_type": "PATH_STATE",
+  "msg_id": "L2-001207",
+  "sender": "L2",
+  "timestamp": 1763472031000,
+  "ttl_ms": 1500,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": 0,
+   "rtt": 12.4,
+   "loss": 0.3,
+   "bandwidth": 84.2,
+   "risk": null,
+   "confidence": 0.9,
+   "severity": null,
+   "decision": null,
+   "jitter": 1.1,
+   "available": true
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "RISK",
+  "msg_id": "L1-000482",
+  "sender": "L1",
+  "timestamp": 1763472031250,
+  "ttl_ms": 1500,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": 1,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": 0.62,
+   "confidence": 0.81,
+   "severity": "high",
+   "decision": "degrade"
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "ADMISSIBLE_PATHS",
+  "msg_id": "L4-000031",
+  "sender": "L4",
+  "timestamp": 1763472031260,
+  "ttl_ms": null,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": 1,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": "degrade",
+   "links": [
+    "h1-sB",
+    "sB-h2"
+   ],
+   "cost": 0.47
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "PROPOSAL",
+  "msg_id": "L3-004410",
+  "sender": "L3",
+  "timestamp": 1763472031300,
+  "ttl_ms": 100,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": null,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": null,
+   "split": {
+    "0": 90,
+    "1": 10
+   },
+   "actions": {
+    "0": "prefer",
+    "1": "degrade"
+   },
+   "params_version": 1
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "VERDICT",
+  "msg_id": "L5-004410",
+  "sender": "L5",
+  "timestamp": 1763472031305,
+  "ttl_ms": 100,
+  "in_reply_to": "L3-004410",
+  "payload": {
+   "path_id": null,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": null,
+   "status": "corrected",
+   "split": {
+    "0": 80,
+    "1": 20
+   },
+   "violated_rules": [
+    "capacite",
+    "stabilite"
+   ]
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "EXEC_REPORT",
+  "msg_id": "L6-000958",
+  "sender": "L6",
+  "timestamp": 1763472031340,
+  "ttl_ms": null,
+  "in_reply_to": "L5-004410",
+  "payload": {
+   "path_id": null,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": null,
+   "success": true,
+   "installed_rules": [
+    "sA-0x0012",
+    "sB-0x0013"
+   ]
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "EVENT",
+  "msg_id": "L1-000483",
+  "sender": "L1",
+  "timestamp": 1763472031251,
+  "ttl_ms": null,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": 1,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": "high",
+   "decision": null,
+   "event": "risk_high",
+   "context": {
+    "path_state": {
+     "rtt": 41.3,
+     "loss": 4.0,
+     "bandwidth": 6.2
+    },
+    "risk": {
+     "risk": 0.62,
+     "confidence": 0.81
+    }
+   }
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "PARAMS_UPDATE",
+  "msg_id": "R1-000017",
+  "sender": "R1",
+  "timestamp": 1763472031420,
+  "ttl_ms": 2000,
+  "in_reply_to": "L1-000483",
+  "payload": {
+   "path_id": 1,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": null,
+   "params_version": 2,
+   "weights": {
+    "delay": 0.3,
+    "loss": 0.2,
+    "bandwidth": 0.15,
+    "risk": 0.35
+   },
+   "seuils": {
+    "haut": 0.4,
+    "bas": 0.25
+   },
+   "lambda": 0.2
+  }
+ },
+ {
+  "schema_version": "1.0",
+  "msg_type": "HEARTBEAT",
+  "msg_id": "RELAIS-000210",
+  "sender": "RELAIS",
+  "timestamp": 1763472035000,
+  "ttl_ms": null,
+  "in_reply_to": null,
+  "payload": {
+   "path_id": null,
+   "rtt": null,
+   "loss": null,
+   "bandwidth": null,
+   "risk": null,
+   "confidence": null,
+   "severity": null,
+   "decision": null
+  }
+ }
+]

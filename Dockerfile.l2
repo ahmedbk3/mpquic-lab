@@ -1,0 +1,8 @@
+# Adds the Python libraries needed by the L2 agent on top of the image you already built.
+# No recompilation: this takes a few seconds.
+#
+#   docker build -f Dockerfile.l2 -t mpquic-lab:s10 .
+#
+# Later, put the same pip line in the main Dockerfile.
+FROM mpquic-lab:s4
+RUN pip3 install --no-cache-dir pyzmq jsonschema psutil
