@@ -1,0 +1,12 @@
+# Adds what the L1 agent needs on top of the lab image (no recompilation).
+#
+#   docker build -f Dockerfile.l1 -t mpquic-lab:l1 .
+#
+# scikit-learn 1.7.2 is the newest version for the Python 3.10 of Ubuntu 22.04,
+# so the model is trained inside this image (python3 -m agents.l1.train).
+# hping3 and nmap are for the attack scenarios (flood, scan); ethtool to turn off
+# packet merging (offloads) on the captured interfaces if needed.
+FROM mpquic-lab:s4
+RUN apt-get update && apt-get install -y --no-install-recommends hping3 nmap ethtool \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip3 install --no-cache-dir scikit-learn==1.7.2 pandas joblib pyzmq jsonschema psutil
