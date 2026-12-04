@@ -68,3 +68,18 @@ python3 -m tools.check_l2                                       # automatic lab 
 * `PicoquicSource` (RTT and loss from QUIC statistics): depends on S6.
 * L2 does not check the `msg_id` order of the RISK messages it receives (it only uses the latest).
 * `LabSource` and `tools/lab_faults.py` were only tested with a fake lab (parsers and logic), not on a real Mininet.
+
+## How to link your agent
+
+1. Connect to the shared proxy in [common/bus.py](../../common/bus.py) (`PUB` -> `tcp://127.0.0.1:5555`, `SUB` -> `tcp://127.0.0.1:5556`) using two frames `[msg_type, json]`.
+2. **To feed L2**: publish `RISK` (L1, used to silence `path_degraded` during high security risk).
+3. **To consume L2**: subscribe to `PATH_STATE` and `EVENT` (`path_down`, `path_degraded`).
+
+### Link status
+
+| Link | Direction | Topic(s) | Status |
+|---|---|---|---|
+| Measurements -> L2 | Input | `SimulatedSource` / `LabSource` / `PicoquicSource` | **Simulated** (`--source sim`), **real** (`--source lab` in Mininet), or **stub** (`PicoquicSource`, stage S6) |
+| L1 -> L2 | Input | `RISK` | **Real** (`agents/l1`) or **simulated** (`tools/fake_inputs.py --mode l1`) |
+| L2 -> L1, L3, L4, L5 | Output | `PATH_STATE`, `EVENT` | **Real** (`agents/l1`, `agents/l3`, `agents/l4`, `agents/l5` subscribe) |
+| L2 -> R1 | Output | `EVENT` | **Not implemented yet** (no R1 agent yet) |

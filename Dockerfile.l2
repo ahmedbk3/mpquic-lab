@@ -5,4 +5,4 @@
 #
 # Later, put the same pip line in the main Dockerfile.
 FROM mpquic-lab:s4
-RUN pip3 install --no-cache-dir pyzmq jsonschema psutil
+RUN pip3 install --no-cache-dir pyzmq jsonschema psutil networkx

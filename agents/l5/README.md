@@ -67,3 +67,21 @@ For each incoming `PROPOSAL`:
 6. **Rule names in `violated_rules`**: uses English names (`capacity`, `availability`, `security`, `stability`) rather than Annex B's French strings (`capacite`, `stabilite`).
 7. **Schema details**: `common/schema.json` enforces the 8 common payload fields plus conditional fields for `PATH_STATE` and `EVENT`, while allowing additional payload fields for `PROPOSAL`, `VERDICT`, `EXEC_REPORT`, and `PARAMS_UPDATE` (whose shapes come from `agents/l2/tests/annex_b_examples.json`).
 8. **R1 `PARAMS_UPDATE` ranges**: validates `params_version >= current`, weights in `[0, 1]` summing to `1.0`, `seuils` in `[0, 1]` with `bas <= haut` and `haut > 0`, and `lambda` in `[0, 1]`; out-of-range updates are rejected and logged.
+
+## How to link your agent
+
+1. Connect to the shared proxy in [common/bus.py](../../common/bus.py) (`PUB` -> `tcp://127.0.0.1:5555`, `SUB` -> `tcp://127.0.0.1:5556`) using two frames `[msg_type, json]`.
+2. **To feed L5**: publish `PROPOSAL` (L3), `PATH_STATE` (L2), `RISK` (L1), `EXEC_REPORT` (L6), or `PARAMS_UPDATE` (R1).
+3. **To consume L5**: subscribe to `VERDICT` (matched via `in_reply_to == PROPOSAL.msg_id`) and `EVENT` (`agent_disagreement`).
+
+### Link status
+
+| Link | Direction | Topic(s) | Status |
+|---|---|---|---|
+| L3 -> L5 | Input | `PROPOSAL` | **Real** (`agents/l3`) or **simulated** (`tools/fake_inputs.py --mode l5`) |
+| L2 -> L5 | Input | `PATH_STATE` | **Real** (`agents/l2`) or **simulated** (`tools/fake_inputs.py --mode l5`) |
+| L1 -> L5 | Input | `RISK` | **Real** (`agents/l1`) or **simulated** (`tools/fake_inputs.py --mode l1`) |
+| L6 -> L5 | Input | `EXEC_REPORT` | **Not implemented yet** |
+| R1 -> L5 | Input | `PARAMS_UPDATE` | **Not implemented yet** (uses `params_version = 1` defaults) |
+| L5 -> L3 | Output | `VERDICT` | **Real** (`agents/l3` subscribes and applies) |
+| L5 -> L6 / R1 | Output | `VERDICT`, `EVENT agent_disagreement` | **Not implemented yet** (visible in `tools/bus_monitor.py`) |

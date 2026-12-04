@@ -1,8 +1,9 @@
-"""Fake L1 (RISK), L2 (PATH_STATE), and L3 (PROPOSAL) publisher for testing L5 on the bus.
+"""Fake inputs publisher for testing agents on the ZeroMQ bus.
 
-Run after starting `tools.bus_proxy`, `tools.bus_monitor --validate`, and `agents.l5.l5_agent`:
-    python3 -m tools.fake_inputs
-    python3 -m tools.fake_inputs --no-path-state    # if real L2 agent is already running
+Modes:
+  --mode l5 : default standalone L5 test (PATH_STATE + 60/40 + RISK + 90/10 -> 80/20)
+  --mode l1 : scripted fake L1 for E2E (L2 sim + L4 + L3 + L5):
+              publishes RISK low -> high on path 1 (+ EVENT risk_high) -> low again
 """
 import argparse
 import json
@@ -45,18 +46,39 @@ def _path_state_msg(counter, path_id, bw, now_ms):
     )
 
 
-def _risk_msg(counter, path_id, risk, severity, now_ms):
+def _risk_msg(counter, path_id, risk, severity, now_ms, ttl_ms=1500):
     return _envelope(
-        "L1", counter, "RISK", now_ms, 1500,
+        "L1", counter, "RISK", now_ms, ttl_ms,
         {
             "path_id": path_id,
             "rtt": None,
             "loss": None,
             "bandwidth": None,
             "risk": risk,
-            "confidence": 0.81,
+            "confidence": 0.85,
             "severity": severity,
             "decision": "degrade" if severity == "high" else "normal",
+        },
+    )
+
+
+def _risk_high_event(counter, path_id, risk, now_ms):
+    return _envelope(
+        "L1", counter, "EVENT", now_ms, None,
+        {
+            "path_id": path_id,
+            "rtt": None,
+            "loss": None,
+            "bandwidth": None,
+            "risk": None,
+            "confidence": None,
+            "severity": "high",
+            "decision": None,
+            "event": "risk_high",
+            "context": {
+                "path_state": None,
+                "risk": {"risk": risk, "confidence": 0.85},
+            },
         },
     )
 
@@ -82,14 +104,68 @@ def _proposal_msg(counter, split_0, split_1, now_ms, params_version=1, ttl_ms=10
     )
 
 
+def run_l5_demo(send, delay, no_path_state):
+    l2_seq = 0
+    l1_seq = 0
+    l3_seq = 0
+
+    now = int(time.time() * 1000)
+    if not no_path_state:
+        l2_seq += 1
+        send(_path_state_msg(l2_seq, 0, 84.2, now))
+        l2_seq += 1
+        send(_path_state_msg(l2_seq, 1, 6.2, now))
+
+    for _ in range(2):
+        l3_seq += 1
+        send(_proposal_msg(l3_seq, 60, 40, int(time.time() * 1000)))
+        time.sleep(delay)
+
+    l1_seq += 1
+    send(_risk_msg(l1_seq, 1, 0.62, "high", int(time.time() * 1000)))
+    time.sleep(delay)
+
+    l3_seq += 1
+    send(_proposal_msg(l3_seq, 90, 10, int(time.time() * 1000)))
+
+
+def run_l1_script(send, period_s, low_s, high_s, recover_s):
+    """Publish scripted L1 RISK: low -> high on path 1 -> low again."""
+    seq = 0
+    ttl_ms = int(round(period_s * 1000 * 3))
+    phases = [
+        ("low", low_s, 0.05, "low"),
+        ("high", high_s, 0.62, "high"),
+        ("recover", recover_s, 0.05, "low"),
+    ]
+    for name, dur_s, r1, sev1 in phases:
+        ticks = max(1, int(round(dur_s / period_s)))
+        for idx in range(ticks):
+            now = int(time.time() * 1000)
+            seq += 1
+            send(_risk_msg(seq, 0, 0.05, "low", now, ttl_ms=ttl_ms))
+            seq += 1
+            send(_risk_msg(seq, 1, r1, sev1, now, ttl_ms=ttl_ms))
+            if name == "high" and idx == 0:
+                seq += 1
+                send(_risk_high_event(seq, 1, r1, now))
+            time.sleep(period_s)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Publish fake L1/L2/L3 inputs for L5 testing")
+    parser = argparse.ArgumentParser(description="Publish fake inputs on the ZeroMQ bus")
+    parser.add_argument("--mode", choices=["l5", "l1"], default="l5",
+                        help="l5: standalone L5 demo; l1: scripted fake L1 for E2E")
     parser.add_argument("--pub", default=bus.PUBLISH_ENDPOINT, help="bus endpoint to publish to")
-    parser.add_argument("--delay", type=float, default=0.3, help="delay in seconds between steps")
+    parser.add_argument("--delay", type=float, default=0.3, help="delay in seconds (mode=l5)")
+    parser.add_argument("--period", type=float, default=0.5, help="RISK period in seconds (mode=l1)")
+    parser.add_argument("--low-s", type=float, default=2.5, help="initial low-risk phase (mode=l1)")
+    parser.add_argument("--high-s", type=float, default=3.5, help="high-risk phase on path 1 (mode=l1)")
+    parser.add_argument("--recover-s", type=float, default=3.0, help="recovery low-risk phase (mode=l1)")
     parser.add_argument(
         "--no-path-state",
         action="store_true",
-        help="do not publish fake PATH_STATE (use when real L2 is running)",
+        help="do not publish fake PATH_STATE (mode=l5 when real L2 is running)",
     )
     args = parser.parse_args()
 
@@ -106,31 +182,11 @@ def main():
             msg["msg_type"], msg["msg_id"],
             json.dumps(msg["payload"], separators=(",", ":"))), flush=True)
 
-    l2_seq = 0
-    l1_seq = 0
-    l3_seq = 0
+    if args.mode == "l1":
+        run_l1_script(send, args.period, args.low_s, args.high_s, args.recover_s)
+    else:
+        run_l5_demo(send, args.delay, args.no_path_state)
 
-    now = int(time.time() * 1000)
-    if not args.no_path_state:
-        l2_seq += 1
-        send(_path_state_msg(l2_seq, 0, 84.2, now))
-        l2_seq += 1
-        send(_path_state_msg(l2_seq, 1, 6.2, now))
-
-    # Step 1 & 2: move current split from initial 50/50 to 60/40 and clear cooldown.
-    for _ in range(2):
-        l3_seq += 1
-        send(_proposal_msg(l3_seq, 60, 40, int(time.time() * 1000)))
-        time.sleep(args.delay)
-
-    # High risk on path 1 (annex B.1 values: risk=0.62, severity=high).
-    l1_seq += 1
-    send(_risk_msg(l1_seq, 1, 0.62, "high", int(time.time() * 1000)))
-    time.sleep(args.delay)
-
-    # Step 3: Report example PROPOSAL 90/10 -> L5 should reply VERDICT corrected 80/20.
-    l3_seq += 1
-    send(_proposal_msg(l3_seq, 90, 10, int(time.time() * 1000)))
     time.sleep(0.2)
     pub.close()
 

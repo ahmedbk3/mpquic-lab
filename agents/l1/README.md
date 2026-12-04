@@ -106,3 +106,18 @@ python3 -m agents.l1.lab_traffic udpflood --path 0 --duration 20
 * The attacker is h1 itself (the client). A separate attacker host (h3 on sA) is still to add.
 * Retrain/test on the Multipath QUIC dataset generated in Mininet, ideally recorded with the
   same extractor (`watch_flows --csv ... --label ...`).
+
+## How to link your agent
+
+1. Connect to the shared proxy in [common/bus.py](../../common/bus.py) (`PUB` -> `tcp://127.0.0.1:5555`, `SUB` -> `tcp://127.0.0.1:5556`) using two frames `[msg_type, json]`.
+2. **To feed L1**: publish `PATH_STATE` (L2, optional context attached to `EVENT risk_high`).
+3. **To consume L1**: subscribe to `RISK` and `EVENT` (`risk_high`).
+
+### Link status
+
+| Link | Direction | Topic(s) | Status |
+|---|---|---|---|
+| Traffic source -> L1 | Input | `ReplaySource` / `LabSource` | **Simulated** (`merged.csv` replay) or **real** (`LabSource` packet capture in Mininet) |
+| L2 -> L1 | Input | `PATH_STATE` | **Real** (`agents/l2`) |
+| L1 -> L2, L3, L4, L5 | Output | `RISK`, `EVENT risk_high` | **Real** (`agents/l2`, `agents/l3`, `agents/l4`, `agents/l5` subscribe); `tools/fake_inputs.py --mode l1` provides a scripted fallback without the trained model |
+| L1 -> R1 | Output | `EVENT risk_high` | **Not implemented yet** (no R1 agent yet) |
