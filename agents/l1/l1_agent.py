@@ -1,0 +1,279 @@
+"""L1 agent: estimates the security risk of each path and publishes it (report 4.1).
+
+Run (from the repository root, see agents/l1/README.md):
+    python3 -m agents.l1.l1_agent --source replay --data /data/merged.csv --no-bus
+    python3 -m agents.l1.l1_agent --source replay --data /data/merged.csv     # on the bus
+
+Every period, for each path: score the flows with the Random Forest, turn the
+scores into p_attack, smooth it into a risk R(t), choose a level with
+hysteresis, publish RISK. When a path's risk becomes high, also publish one
+EVENT risk_high for R1. L1 suggests; L3/L4 decide and L5 can veto.
+"""
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+import time
+
+import numpy as np
+
+from agents.l1 import config
+from agents.l1.messages import MessageBuilder, ValidationError
+from agents.l1.risk import PathRisk, confidence, path_probability
+
+log = logging.getLogger("L1")
+
+
+class FlowModel:
+    """The trained Random Forest (agents/l1/model/l1_model.joblib, made by train.py)."""
+
+    def __init__(self, path=None):
+        import joblib
+        bundle = joblib.load(path or config.MODEL_PATH)
+        self.model = bundle["model"]
+        self.features = bundle["features"]
+        # Live windows are small (tens to hundreds of flows): spreading them over all
+        # CPU cores costs more than it saves, so predict on one core.
+        for calibrated in getattr(self.model, "calibrated_classifiers_", []):
+            if hasattr(calibrated.estimator, "n_jobs"):
+                calibrated.estimator.n_jobs = 1
+        if hasattr(self.model, "n_jobs"):
+            self.model.n_jobs = 1
+        log.info("model loaded: %d features, trained with scikit-learn %s",
+                 len(self.features), bundle.get("sklearn_version", "?"))
+
+    def score(self, flows):
+        if len(flows) == 0:
+            return np.zeros(0)
+        X = np.log1p(flows[self.features].clip(lower=0))
+        return self.model.predict_proba(X)[:, 1]
+
+
+def guess_family(flows, flagged):
+    """Simple rule on the flagged flows (the model itself is binary)."""
+    f = flows[flagged]
+    if len(f) == 0:
+        return "benign"
+    if (f["Protocol"] == 17).mean() >= 0.5:
+        return "flood_udp"
+    if (f["Total Fwd Packets"] + f["Total Backward Packets"]).median() <= 2:
+        return "scan"
+    return "flood_tcp"
+
+
+class L1Agent:
+    """The logic of the agent, without any network code (so it is easy to test)."""
+
+    def __init__(self, source, model, settings=None, path_ids=None):
+        self.settings = settings or config.Settings()
+        self.path_ids = list(path_ids or config.PATH_IDS)
+        self.source = source
+        self.model = model
+        self.builder = MessageBuilder(self.settings)
+        self.paths = {pid: PathRisk(pid, self.settings) for pid in self.path_ids}
+        self.last_path_state = {}   # path_id -> payload of the last PATH_STATE from L2
+        self.last_event_ms = {}     # path_id -> when risk_high was last sent
+
+    def handle_path_state(self, message):
+        if message.get("msg_type") == "PATH_STATE":
+            self.last_path_state[message["payload"]["path_id"]] = message["payload"]
+
+    def tick(self, now_ms, elapsed_s):
+        """Score the flows of this window and return the messages to publish."""
+        windows = self.source.read_all(self.path_ids, elapsed_s, self.settings.period_s)
+        # score the flows of all paths in ONE call (each call has a fixed cost)
+        present = [pid for pid in self.path_ids
+                   if windows.get(pid) is not None and len(windows[pid])]
+        all_scores = {}
+        if present:
+            import pandas as pd
+            scores = self.model.score(pd.concat([windows[pid] for pid in present],
+                                                ignore_index=True))
+            start = 0
+            for pid in present:
+                all_scores[pid] = scores[start:start + len(windows[pid])]
+                start += len(windows[pid])
+        messages = []
+        for pid in self.path_ids:
+            flows = windows.get(pid)
+            n = 0 if flows is None else len(flows)
+            if n:
+                scores = all_scores[pid]
+                nbytes = (flows["Total Length of Fwd Packets"]
+                          + flows["Total Length of Bwd Packets"]).to_numpy()
+                p_attack, flagged = path_probability(scores, nbytes, self.settings)
+                family = guess_family(flows, flagged) if p_attack >= 0.5 else "benign"
+            else:
+                p_attack, family = 0.0, "benign"
+
+            # single-packet flows (live source only): never scored by the model, but a
+            # burst of them (random-port flood, SYN flood without answers) is suspicious
+            singles = flows.attrs.get("single_packet_flows", {}) if flows is not None else {}
+            n_single = sum(singles.values())
+            if n_single:
+                p_burst = min(1.0, n_single / self.settings.period_s / self.settings.burst_rate)
+                if p_burst > p_attack:
+                    p_attack = p_burst
+                    if p_burst >= 0.5:
+                        family = "flood_udp" if singles.get(17, 0) >= singles.get(6, 0) else "flood_tcp"
+
+            path = self.paths[pid]
+            was_high = path.severity == "high"
+            path.update(p_attack, now_ms)
+            try:
+                risk_msg = self.builder.risk(
+                    pid, path.risk, confidence(p_attack, n + n_single, self.settings),
+                    path.severity, path.decision, now_ms,
+                    extra={"p_attack": round(p_attack, 4), "attack_family": family,
+                           "flows": n, "single_flows": n_single, "level": path.level_name})
+                messages.append(risk_msg)
+                if path.severity == "high" and not was_high and self._event_allowed(pid, now_ms):
+                    messages.append(self.builder.risk_high_event(
+                        pid, risk_msg["payload"], self.last_path_state.get(pid), now_ms))
+            except ValidationError as error:
+                log.error("message for path %s rejected by the schema: %s", pid, error.message)
+        return messages
+
+    def _event_allowed(self, path_id, now_ms):
+        last = self.last_event_ms.get(path_id)
+        if last is not None and now_ms - last < self.settings.min_event_gap_s * 1000:
+            return False
+        self.last_event_ms[path_id] = now_ms
+        return True
+
+
+# ======================================================================
+# Main loop (time, ZeroMQ, cost measurement), same structure as L2
+# ======================================================================
+def run_forever(agent, duration_s=0, use_bus=True, pub_endpoint=None, sub_endpoint=None,
+                stop_event=None):
+    stop = {"now": False}
+
+    def request_stop(_signum, _frame):
+        stop["now"] = True
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, request_stop)
+        signal.signal(signal.SIGTERM, request_stop)
+
+    pub = sub = None
+    if use_bus:
+        from common import bus
+        pub = bus.make_publisher(pub_endpoint or bus.PUBLISH_ENDPOINT)
+        sub = bus.make_subscriber(["PATH_STATE"], sub_endpoint or bus.SUBSCRIBE_ENDPOINT)
+        time.sleep(0.5)
+
+    try:
+        import psutil
+        process = psutil.Process()
+        process.cpu_percent(None)
+    except ImportError:
+        process = None
+
+    period = agent.settings.period_s
+    started = time.monotonic()
+    next_tick = started
+    ticks = 0
+    work_times = []
+
+    while not stop["now"]:
+        if stop_event is not None and stop_event.is_set():
+            break
+        if duration_s and time.monotonic() - started >= duration_s:
+            break
+        t0 = time.monotonic()
+
+        if use_bus:
+            while True:
+                message = bus.receive(sub, 0)
+                if message is None:
+                    break
+                agent.handle_path_state(message)
+
+        ticks += 1
+        for message in agent.tick(int(time.time() * 1000), ticks * period):
+            if use_bus:
+                bus.publish(pub, message)
+            else:
+                print(json.dumps(message, separators=(",", ":")), flush=True)
+
+        work_times.append(time.monotonic() - t0)
+        if ticks % 20 == 0:
+            log_cost(process, work_times, period)
+
+        next_tick += period
+        delay = next_tick - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            log.warning("period overrun by %.0f ms", -delay * 1000)
+            next_tick = time.monotonic()
+
+    log_cost(process, work_times, period)
+    if use_bus:
+        time.sleep(0.2)
+        pub.close()
+        sub.close()
+
+
+def log_cost(process, work_times, period):
+    """Cost of L1 (report 5.6): time per period, CPU, memory."""
+    if not work_times:
+        return
+    text = "%d periods, work per period: mean %.1f ms, max %.1f ms (period = %.0f ms)" % (
+        len(work_times), 1000 * sum(work_times) / len(work_times),
+        1000 * max(work_times), 1000 * period)
+    if process is not None:
+        text += ", CPU %.1f %%, memory %.0f MB" % (
+            process.cpu_percent(None), process.memory_info().rss / 1e6)
+    log.info(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="L1 agent: security risk of each path")
+    parser.add_argument("--source", choices=["replay", "lab"], default="replay")
+    parser.add_argument("--data", default="/data/merged.csv", help="merged.csv (replay source)")
+    parser.add_argument("--model", default=None, help="model file (default agents/l1/model/)")
+    parser.add_argument("--attacked-path", type=int, default=1, help="replay: path under attack")
+    parser.add_argument("--period", type=float, default=None, help="period in seconds")
+    parser.add_argument("--lam", type=float, default=None, help="risk decay per second")
+    parser.add_argument("--duration", type=float, default=0, help="stop after N seconds (0 = never)")
+    parser.add_argument("--no-bus", action="store_true", help="print messages instead of publishing")
+    parser.add_argument("--pub", default=None)
+    parser.add_argument("--sub", default=None)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stderr)
+    settings = config.Settings()
+    if args.period:
+        settings.period_s = args.period
+    if args.lam:
+        settings.lam = args.lam
+    log.info("period %.0f ms, ttl %d ms, lambda %.2f", settings.period_s * 1000,
+             settings.ttl_ms, settings.lam)
+
+    try:
+        model = FlowModel(args.model)
+    except FileNotFoundError:
+        sys.exit("error: no model. Train it first:  python3 -m agents.l1.train --data /data/merged.csv")
+    try:
+        if args.source == "replay":
+            from agents.l1.sources import ReplaySource
+            log.info("loading replay flows from %s ...", args.data)
+            source = ReplaySource(args.data, attacked_path=args.attacked_path)
+        else:
+            from agents.l1.sources import LabSource
+            source = LabSource()
+            log.info("capturing %s", source.ifaces)
+    except (FileNotFoundError, NotImplementedError, ValueError, RuntimeError, PermissionError) as error:
+        sys.exit("error: %s" % error)
+
+    run_forever(L1Agent(source, model, settings), args.duration, not args.no_bus,
+                args.pub, args.sub)
+
+
+if __name__ == "__main__":
+    main()
