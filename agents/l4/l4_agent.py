@@ -17,6 +17,7 @@ from agents.l4 import config
 from agents.l4.graph import (
     L4State,
     apply_port_status,
+    expire_params,
     process_message,
     recompute,
 )
@@ -84,6 +85,15 @@ class L4Agent:
         """Process one incoming bus message; return messages to publish if recomputed."""
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         res = process_message(self.state, message, self.settings, now)
+        self.state = res.next_state
+        if not res.recomputed:
+            return []
+        return self._build_admissible_messages(now)
+
+    def check_params_expiry(self, now_ms: Optional[int] = None) -> List[dict]:
+        """Go back to the default weights if R1 stopped renewing its parameters."""
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        res = expire_params(self.state, self.settings, now)
         self.state = res.next_state
         if not res.recomputed:
             return []
@@ -162,6 +172,8 @@ def run_forever(
         if message is not None:
             for out in agent.handle_message(message, now_ms=now_ms):
                 bus.publish(pub, out)
+        for out in agent.check_params_expiry(now_ms=now_ms):
+            bus.publish(pub, out)
         for out in agent.maybe_republish(now_ms=now_ms):
             bus.publish(pub, out)
 

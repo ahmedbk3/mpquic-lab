@@ -58,7 +58,7 @@ at 45 s (false-positive test), and repeats every 60 s. Path 0 stays normal.
 2. **Severity thresholds** 0.30 / 0.60 (annex B: risk 0.62 is `high`).
 3. **Extra payload fields** (`p_attack`, `attack_family`, `flows`, `level`) are allowed by the
    schema (no `additionalProperties: false`). Remove them if the team prefers.
-4. **EVENT risk_high**: once when severity becomes high, never twice within 5 s for a path.
+4. **EVENT risk_high / risk_cleared**: `risk_high` when the risk goes above 0.40, `risk_cleared` when it is back below 0.25 (report 5.3). R1 can change both thresholds and lambda for a limited time; `risk_high` is sent again before they expire if the attack lasts. Two new episodes are at least 5 s apart.
 
 ## Live mode (LabSource)
 
@@ -120,4 +120,5 @@ python3 -m agents.l1.lab_traffic udpflood --path 0 --duration 20
 | Traffic source -> L1 | Input | `ReplaySource` / `LabSource` | **Simulated** (`merged.csv` replay) or **real** (`LabSource` packet capture in Mininet) |
 | L2 -> L1 | Input | `PATH_STATE` | **Real** (`agents/l2`) |
 | L1 -> L2, L3, L4, L5 | Output | `RISK`, `EVENT risk_high` | **Real** (`agents/l2`, `agents/l3`, `agents/l4`, `agents/l5` subscribe); `tools/fake_inputs.py --mode l1` provides a scripted fallback without the trained model |
-| L1 -> R1 | Output | `EVENT risk_high` | **Not implemented yet** (no R1 agent yet) |
+| L1 -> R1 | Output | `EVENT risk_high`, `risk_cleared` | **Real** (`agents/r1`) |
+| R1 -> L1 | Input | `PARAMS_UPDATE` | **Real** (uses `lambda` and `seuils` until they expire) |

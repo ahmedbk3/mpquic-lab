@@ -1,7 +1,7 @@
 """Single-command launcher for the MPQUIC multi-agent system.
 
 Starts Mininet + OS-Ken (optional), ZeroMQ bus proxy, live web dashboard,
-L2, L4, L5, L3, L6, and L1 (real or scripted fake L1) in one terminal, and
+L2, L4, L5, L3, L6, R1 and its relay, the journal, and L1 (real or scripted fake L1) in one terminal, and
 shuts everything down cleanly on Ctrl+C or after --duration seconds.
 
 Examples:
@@ -64,6 +64,15 @@ def main():
                         help="stop automatically after N seconds (0 = until Ctrl+C)")
     parser.add_argument("--loop-fake-l1", action="store_true",
                         help="repeat fake L1 attack/recovery cycle until stopped")
+    parser.add_argument("--no-r1", action="store_true",
+                        help="'local only' variant: no relay and no R1")
+    parser.add_argument("--r1-mode", choices=["event", "systematic"], default="event",
+                        help="call R1 on events, or at every decision step")
+    parser.add_argument("--r1-delay-ms", type=int, default=0, help="simulate a slow R1")
+    parser.add_argument("--stop-r1-at", type=float, default=0,
+                        help="stop R1 after N seconds (to see the degraded mode)")
+    parser.add_argument("--restart-r1-at", type=float, default=0,
+                        help="start R1 again after N seconds (to see the recovery)")
     args = parser.parse_args()
 
     procs: List[subprocess.Popen] = []
@@ -76,6 +85,9 @@ def main():
     signal.signal(signal.SIGTERM, handle_sig)
 
     os.makedirs("/tmp/mpquic-logs", exist_ok=True)
+    for old in ("bus.jsonl", "cost_r1.csv", "cost_relay.csv"):     # one run, one journal
+        if os.path.exists("/tmp/mpquic-logs/" + old):
+            os.remove("/tmp/mpquic-logs/" + old)
     py = sys.executable
 
     def spawn(name: str, cmd: List[str], stdin=None) -> subprocess.Popen:
@@ -111,6 +123,10 @@ def main():
             spawn("dashboard", [py, "-m", "tools.dashboard", "--port", str(args.port)])
             print("==> Live topology dashboard: http://localhost:%d" % args.port, flush=True)
 
+        # journal of every message (report 5.2)
+        spawn("journal", [py, "-m", "tools.bus_monitor", "--quiet",
+                          "--log", "/tmp/mpquic-logs/bus.jsonl"])
+
         # 4. Agents: L2, L4, L5, L3, L6
         l2_source = "sim" if args.no_mininet else "lab"
         l6_backend = "fake" if args.no_mininet else "ovs"
@@ -119,6 +135,13 @@ def main():
         spawn("l5", [py, "-m", "agents.l5.l5_agent", "--scenario", args.scenario])
         spawn("l3", [py, "-m", "agents.l3.l3_agent", "--scenario", args.scenario, "--step", str(args.step)])
         spawn("l6", [py, "-m", "agents.l6.l6_agent", "--backend", l6_backend])
+        r1_cmd = [py, "-m", "agents.r1.r1_agent", "--delay-ms", str(args.r1_delay_ms),
+                  "--cost-log", "/tmp/mpquic-logs/cost_r1.csv"]
+        r1_proc = None
+        if not args.no_r1:
+            r1_proc = spawn("r1", r1_cmd)
+            spawn("relay", [py, "-m", "agents.r1.relay", "--mode", args.r1_mode,
+                            "--cost-log", "/tmp/mpquic-logs/cost_relay.csv"])
         time.sleep(0.8)
 
         # 5. L1 (real or fake scripted)
@@ -142,12 +165,24 @@ def main():
         # 6. Stream bus monitor summary in this foreground terminal
         mon_proc = subprocess.Popen(
             [py, "-m", "tools.bus_monitor", "--validate",
-             "--topics", "ADMISSIBLE_PATHS", "RISK", "PROPOSAL", "VERDICT", "EXEC_REPORT", "EVENT"]
+             "--topics", "ADMISSIBLE_PATHS", "RISK", "PROPOSAL", "VERDICT", "EXEC_REPORT", "EVENT",
+             "PARAMS_UPDATE"]
         )
         procs.append(mon_proc)
 
         started = time.monotonic()
+        r1_stopped = r1_restarted = False
         while not stop["now"]:
+            elapsed = time.monotonic() - started
+            if r1_proc and args.stop_r1_at and not r1_stopped and elapsed >= args.stop_r1_at:
+                print("[demo] stopping R1", flush=True)
+                r1_proc.terminate()
+                r1_stopped = True
+            if r1_stopped and args.restart_r1_at and not r1_restarted \
+                    and elapsed >= args.restart_r1_at:
+                print("[demo] starting R1 again", flush=True)
+                r1_proc = spawn("r1_restarted", r1_cmd)
+                r1_restarted = True
             if args.duration and (time.monotonic() - started) >= args.duration:
                 break
             if args.l1 == "fake" and args.loop_fake_l1 and fake_proc.poll() is not None:

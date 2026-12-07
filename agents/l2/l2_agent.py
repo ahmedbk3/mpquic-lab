@@ -18,6 +18,7 @@ from agents.l2 import config
 from agents.l2.messages import MessageBuilder, ValidationError
 from agents.l2.path_stats import PathStats
 from agents.l2.sources import LabSource, PicoquicSource, SimulatedSource
+from common.renewal import renewal_due
 
 log = logging.getLogger("L2")
 
@@ -33,6 +34,16 @@ class L2Agent:
         self.stats = {pid: PathStats(pid, self.settings) for pid in self.path_ids}
         self.last_risk = {}         # path_id -> last RISK message received from L1
         self.last_event_ms = {}     # (path_id, event) -> when we last emitted it
+        self.params_expiry_ms = None    # end of validity of R1's parameters
+
+    # ---- Messages from the bus ----
+    def handle_message(self, message):
+        if message.get("msg_type") == "PARAMS_UPDATE":
+            # only the validity matters: it tells when path_degraded must be sent again
+            ttl = message.get("ttl_ms")
+            self.params_expiry_ms = None if ttl is None else message["timestamp"] + ttl
+        else:
+            self.handle_risk(message)
 
     # ---- RISK messages from L1 (needed for the "sans risque élevé" condition) ----
     def handle_risk(self, message):
@@ -62,12 +73,23 @@ class L2Agent:
             stats = self.stats[pid]
             events = stats.update(samples.get(pid), now_ms, self.risk_is_high(pid, now_ms))
             snapshot = stats.snapshot()
+            # renewal (report 5.4): the degradation is still there
+            renew = (not events and stats.degraded and not self.risk_is_high(pid, now_ms)
+                     and renewal_due(self.params_expiry_ms,
+                                     self.last_event_ms.get((pid, "path_degraded")), now_ms))
             try:
                 messages.append(self.builder.path_state(snapshot, now_ms))
                 for name in events:
                     event = self._make_event(name, pid, snapshot, now_ms)
                     if event is not None:
                         messages.append(event)
+                if renew:
+                    self.last_event_ms[(pid, "path_degraded")] = now_ms
+                    event = self.builder.event(
+                        "path_degraded", snapshot, self.settings.severity_path_degraded,
+                        (self.last_risk.get(pid) or {}).get("payload"), now_ms)
+                    event["payload"]["context"]["renewal"] = True
+                    messages.append(event)
             except ValidationError as error:
                 # Never publish a message that breaks schema.json.
                 log.error("message for path %s rejected by the schema: %s", pid, error.message)
@@ -108,7 +130,7 @@ def run_forever(agent, duration_s=0, use_bus=True, pub_endpoint=None, sub_endpoi
     if use_bus:
         from common import bus           # imported here: --no-bus works without ZeroMQ
         pub = bus.make_publisher(pub_endpoint or bus.PUBLISH_ENDPOINT)
-        sub = bus.make_subscriber(["RISK"], sub_endpoint or bus.SUBSCRIBE_ENDPOINT)
+        sub = bus.make_subscriber(["RISK", "PARAMS_UPDATE"], sub_endpoint or bus.SUBSCRIBE_ENDPOINT)
         time.sleep(0.5)                  # let ZeroMQ connect before the first message
 
     try:                                 # psutil is optional: only for the cost report (5.6)
@@ -136,7 +158,7 @@ def run_forever(agent, duration_s=0, use_bus=True, pub_endpoint=None, sub_endpoi
                 message = bus.receive(sub, 0)
                 if message is None:
                     break
-                agent.handle_risk(message)
+                agent.handle_message(message)
 
         for message in agent.tick(int(time.time() * 1000)):
             if use_bus:

@@ -1,6 +1,6 @@
 # Multi-Agent Risk-Aware SDN Routing for Multipath QUIC
 
-This guide explains the full multi-agent architecture (`L1`–`L6`), how to run everything in **one command**, and **exactly where to plug in Stage S6 (Multipath Picoquic) and R1 (Remote Coordination)**.
+This guide explains the full multi-agent architecture (`L1`–`L6`), how to run everything in **one command**, and **exactly where to plug in Stage S6 (Multipath Picoquic)**.
 
 ---
 
@@ -17,7 +17,7 @@ All agents are independent Python 3.10 processes communicating exclusively via J
             ▼                                │
    ┌─────────────────┐                       ▼
    │  L2 (Metrics)   │──────────►┌─────────────────────────┐
-   │  PATH_STATE     │           │   L3 (MPQUIC Scheduler) │◄──── R1 (TODO:
+   │  PATH_STATE     │           │   L3 (MPQUIC Scheduler) │◄──── R1 (EVENT ->
    └─────────────────┘           │   PROPOSAL (split %)    │      PARAMS_UPDATE)
                                  └────────────┬────────────┘
                                               │
@@ -54,7 +54,7 @@ All agents are independent Python 3.10 processes communicating exclusively via J
 | **L3 (Traffic Scheduler)** | `agents/l3/` | Done (`LogApplier`; `PicoquicApplier` stub for S6) | [agents/l3/README.md](l3/README.md) |
 | **L5 (Verification)** | `agents/l5/` | Done (strict rule intersection; priority order `TODO`) | [agents/l5/README.md](l5/README.md) |
 | **L6 (OpenFlow Execution)** | `agents/l6/` | Done (`OvsBackend` + `FakeBackend`) | [agents/l6/README.md](l6/README.md) |
-| **R1 (Remote Coordination)** | — | **Not implemented yet** | See Section 6 |
+| **R1 (Remote Coordination)** | `agents/r1/` | Done: relay + R1, degraded mode, cost (values to calibrate) | [agents/r1/README.md](r1/README.md) |
 | **S6 (Multipath Picoquic)** | — | **Not implemented yet** | See Section 5 |
 
 ---
@@ -93,7 +93,8 @@ Then open **`http://localhost:8081`** in your browser to see the live topology g
 docker run --rm -v "$PWD":/lab -w /lab mpquic-lab:l2 \
   python3 -m unittest tests.test_cost tests.test_dashboard \
   agents.l2.tests.test_l2 agents.l3.tests.test_l3 \
-  agents.l4.tests.test_l4 agents.l5.tests.test_l5 agents.l6.tests.test_l6 -v
+  agents.l4.tests.test_l4 agents.l5.tests.test_l5 agents.l6.tests.test_l6 \
+  agents.r1.tests.test_r1 -v
 ```
 
 ---
@@ -135,49 +136,27 @@ Two exact integration hooks are already prepared for you:
 
 ---
 
-## 6. Guide for Teammates Implementing R1 (Remote Coordination)
+## 6. R1 (Remote Coordination)
 
-R1 is the slow supervisory loop that reacts to persistent events and tunes agent parameters via `PARAMS_UPDATE`.
+R1 is implemented in `agents/r1/` (see [its README](r1/README.md)). A local relay
+reads `EVENT`, calls R1 over `tcp://` and publishes its `PARAMS_UPDATE` (annex B.8).
 
-### Inputs R1 should subscribe to (`EVENT` + optionally `EXEC_REPORT`)
 | Event | Emitted by | Meaning |
 |---|---|---|
-| `risk_high` | L1 | Path risk entered `high` severity (`>= 0.60`) |
+| `risk_high` | L1 | Path risk above the high threshold (`> 0.40`) |
+| `risk_cleared` | L1 | That path is calm again (risk `< 0.25`) |
 | `path_down` | L2 | Path missed `>= 3` measurement periods or lost QUIC validation |
 | `path_degraded` | L2 | Sustained loss > 2% or RTT > 1.5x baseline (when risk is not high) |
 | `no_path` | L3 | Zero admissible + available paths remain |
 | `topology_change` | L4 | Switch port/link state changed |
 | `agent_disagreement` | L5 | L3's proposals were non-approved (`corrected`/`kept`) for `N=3` consecutive steps |
 
-### Output R1 must publish (`PARAMS_UPDATE`)
-Follow Annex B.8 in [agents/l2/tests/annex_b_examples.json](l2/tests/annex_b_examples.json):
-```json
-{
-  "schema_version": "1.0",
-  "msg_type": "PARAMS_UPDATE",
-  "msg_id": "R1-000001",
-  "sender": "R1",
-  "timestamp": 1763472031420,
-  "ttl_ms": 2000,
-  "in_reply_to": "L1-000483",
-  "payload": {
-    "path_id": 1,
-    "rtt": null, "loss": null, "bandwidth": null,
-    "risk": null, "confidence": null, "severity": null, "decision": null,
-    "params_version": 2,
-    "weights": {"delay": 0.3, "loss": 0.2, "bandwidth": 0.15, "risk": 0.35},
-    "seuils": {"haut": 0.4, "bas": 0.25},
-    "lambda": 0.2
-  }
-}
-```
-
 ### Validation rules already enforced by L3, L4, and L5
-When R1 publishes `PARAMS_UPDATE`:
+When R1 publishes `PARAMS_UPDATE` (after its `ttl_ms`, L1, L3, L4 and L5 go back to default values and version 1):
 - `params_version`: strictly monotonic integer `>= 1` and `>= current`.
   - **Important**: L5 rejects any `PROPOSAL` whose `params_version` does not match L5's active version, OR whose `PARAMS_UPDATE.ttl_ms` has expired! Keep `ttl_ms` large enough (or refresh `PARAMS_UPDATE` before expiry, or use `ttl_ms: null` if permanent).
 - `weights`: keys `delay`, `loss`, `bandwidth`, `risk`, each in `[0.0, 1.0]` and summing to `1.0` (±`1e-3`). L3 and L4 automatically recompute costs using the new weights (`common/cost.py`).
-- `seuils`: `haut` in `(0.0, 1.0]`, `bas` in `[0.0, 1.0]`, with `bas <= haut`. L5 updates its `high_risk_threshold` from `seuils.haut`.
+- `seuils`: `haut` in `(0.0, 1.0]`, `bas` in `[0.0, 1.0]`, with `bas < haut`. L1 uses both, L5 updates its `high_risk_threshold` from `seuils.haut`.
 - `lambda`: in `[0.0, 1.0]`.
 
 ---

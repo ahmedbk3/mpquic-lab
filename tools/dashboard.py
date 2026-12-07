@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, Optional
 
 from common import bus
+from common.cost import DEFAULT_WEIGHTS
 
 
 class StateStore:
@@ -32,6 +33,8 @@ class StateStore:
         self.last_proposal: Optional[dict] = None
         self.last_verdict: Optional[dict] = None
         self.last_exec: Optional[dict] = None
+        self.last_params: Optional[dict] = None
+        self.relay_state: Optional[str] = None
         self.events: Deque[dict] = deque(maxlen=max_events)
         self.history: Deque[dict] = deque(maxlen=max_history)
 
@@ -41,6 +44,12 @@ class StateStore:
         payload = message.get("payload", {})
 
         with self._lock:
+            if kind == "R1_EXCHANGE":       # journal record of the relay
+                if message.get("state") != self.relay_state:
+                    self.relay_state = message.get("state")
+                    self.events.appendleft({"time": time.strftime("%H:%M:%S"), "kind": "RELAY",
+                                            "summary": "state %s" % self.relay_state})
+                return
             self.msg_count += 1
             if kind == "PATH_STATE":
                 pid = payload.get("path_id")
@@ -129,6 +138,26 @@ class StateStore:
                         payload.get("success"), payload.get("installed_rules", [])
                     ),
                 })
+            elif kind == "PARAMS_UPDATE":
+                version = payload.get("params_version")
+                ttl = message.get("ttl_ms")
+                previous = (self.last_params or {}).get("params_version")
+                self.last_params = {
+                    "params_version": version,
+                    "weights": payload.get("weights"),
+                    "lambda": payload.get("lambda"),
+                    "expiry_ms": None if ttl is None else message.get("timestamp", now) + ttl,
+                    "default": (payload.get("weights") or {}) == DEFAULT_WEIGHTS,
+                }
+                if version != previous:      # renewals are not repeated in the log
+                    self.events.appendleft({
+                        "time": time.strftime("%H:%M:%S"),
+                        "kind": "R1",
+                        "summary": "%s params v%s, risk weight=%s, lambda=%s" % (
+                            "default" if self.last_params["default"] else "adjusted", version,
+                            (payload.get("weights") or {}).get("risk"), payload.get("lambda")
+                        ),
+                    })
             elif kind == "EVENT":
                 self.events.appendleft({
                     "time": time.strftime("%H:%M:%S"),
@@ -138,9 +167,25 @@ class StateStore:
                     ),
                 })
 
-    def snapshot(self) -> Dict[str, Any]:
+    def _params_view(self, now_ms: int) -> Optional[dict]:
+        """Last parameters of R1, with their mode at this instant."""
+        if self.last_params is None:
+            return None
+        expiry = self.last_params["expiry_ms"]
+        if expiry is not None and now_ms > expiry:
+            mode = "expired"         # not renewed: the agents use their default values
+        elif self.last_params.get("default"):
+            mode = "default"
+        else:
+            mode = "adjusted"
+        return dict(self.last_params, mode=mode)
+
+    def snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         with self._lock:
             return {
+                "params": self._params_view(now),
+                "relay_state": self.relay_state,
                 "msg_count": self.msg_count,
                 "path_states": dict(self.path_states),
                 "risks": dict(self.risks),
@@ -176,7 +221,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .ok { background: rgba(34,197,94,0.18); color: var(--ok); }
   .warn { background: rgba(245,158,11,0.18); color: var(--warn); }
   .bad { background: rgba(239,68,68,0.18); color: var(--bad); }
-  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+  .kpi { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
   .kpi-box { background: rgba(15,23,42,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
   .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
   .kpi-val { font-size: 18px; font-weight: 700; margin-top: 4px; }
@@ -191,13 +236,14 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
 <div style="max-width:1200px;margin:0 auto">
   <h1>MPQUIC Risk-Aware Multi-Agent SDN Routing</h1>
-  <div class="sub">Live ZeroMQ Bus View (L1 Risk &bull; L2 Path State &bull; L4 Graph &bull; L3 Scheduler &bull; L5 Verifier &bull; L6 OpenFlow) &mdash; <span id="msg-count">0</span> msgs</div>
+  <div class="sub">Live ZeroMQ Bus View (L1 Risk &bull; L2 Path State &bull; L4 Graph &bull; L3 Scheduler &bull; L5 Verifier &bull; L6 OpenFlow &bull; R1 Coordination) &mdash; <span id="msg-count">0</span> msgs</div>
 
   <div class="kpi">
     <div class="kpi-box"><div class="kpi-label">Applied Split (L5 Verdict)</div><div class="kpi-val" id="kpi-split">-- / --</div></div>
     <div class="kpi-box"><div class="kpi-label">Verdict Status</div><div class="kpi-val" id="kpi-status">--</div></div>
     <div class="kpi-box"><div class="kpi-label">Path 1 Risk (L1)</div><div class="kpi-val" id="kpi-risk1">--</div></div>
     <div class="kpi-box"><div class="kpi-label">L6 OpenFlow Rules</div><div class="kpi-val" id="kpi-rules" style="font-size:14px">--</div></div>
+    <div class="kpi-box"><div class="kpi-label">R1 Parameters</div><div class="kpi-val" id="kpi-params" style="font-size:14px">defaults</div></div>
   </div>
 
   <div class="grid">
@@ -312,6 +358,17 @@ async function poll() {
 
     const ex = s.last_exec;
     document.getElementById('kpi-rules').textContent = ex ? `${ex.installed_rules.join(', ') || 'none'} (ok=${ex.success})` : '--';
+
+    const pm = s.params;
+    const relay = s.relay_state ? ` <span class="muted" style="font-size:11px">relay ${s.relay_state}</span>` : '';
+    if (!pm) document.getElementById('kpi-params').innerHTML = 'defaults' + relay;
+    if (pm) {
+      const pill = pm.mode === 'adjusted' ? 'warn' : 'ok';
+      const label = pm.mode === 'expired' ? 'defaults (expired)' : pm.mode;
+      const w = pm.mode === 'expired' || !pm.weights ? '' : ` risk weight ${pm.weights.risk}`;
+      document.getElementById('kpi-params').innerHTML =
+        `<span class="pill ${pill}">${label}</span> v${pm.params_version}${w}` + relay;
+    }
 
     const ps0 = s.path_states['0'], ps1 = s.path_states['1'];
     const adm0 = s.admissible['0'], adm1 = s.admissible['1'];

@@ -66,7 +66,7 @@ For each incoming `PROPOSAL`:
 5. **Cooldown (`min_steps_between_changes = 2`)**: requires at least 2 decision steps from the last accepted split change before another change is permitted (`1` would disable cooldown).
 6. **Rule names in `violated_rules`**: uses English names (`capacity`, `availability`, `security`, `stability`) rather than Annex B's French strings (`capacite`, `stabilite`).
 7. **Schema details**: `common/schema.json` enforces the 8 common payload fields plus conditional fields for `PATH_STATE` and `EVENT`, while allowing additional payload fields for `PROPOSAL`, `VERDICT`, `EXEC_REPORT`, and `PARAMS_UPDATE` (whose shapes come from `agents/l2/tests/annex_b_examples.json`).
-8. **R1 `PARAMS_UPDATE` ranges**: validates `params_version >= current`, weights in `[0, 1]` summing to `1.0`, `seuils` in `[0, 1]` with `bas <= haut` and `haut > 0`, and `lambda` in `[0, 1]`; out-of-range updates are rejected and logged.
+8. **R1 `PARAMS_UPDATE` ranges**: validates `params_version >= current`, weights in `[0, 1]` summing to `1.0`, `seuils` in `[0, 1]` with `bas < haut` and `haut > 0`, and `lambda` in `[0, 1]`; out-of-range updates are rejected and logged.
 
 ## How to link your agent
 
@@ -82,6 +82,6 @@ For each incoming `PROPOSAL`:
 | L2 -> L5 | Input | `PATH_STATE` | **Real** (`agents/l2`) or **simulated** (`tools/fake_inputs.py --mode l5`) |
 | L1 -> L5 | Input | `RISK` | **Real** (`agents/l1`) or **simulated** (`tools/fake_inputs.py --mode l1`) |
 | L6 -> L5 | Input | `EXEC_REPORT` | **Not implemented yet** |
-| R1 -> L5 | Input | `PARAMS_UPDATE` | **Not implemented yet** (uses `params_version = 1` defaults) |
+| R1 -> L5 | Input | `PARAMS_UPDATE` | **Real** (back to version 1 defaults when it expires) |
 | L5 -> L3 | Output | `VERDICT` | **Real** (`agents/l3` subscribes and applies) |
-| L5 -> L6 / R1 | Output | `VERDICT`, `EVENT agent_disagreement` | **Not implemented yet** (visible in `tools/bus_monitor.py`) |
+| L5 -> L6 / R1 | Output | `VERDICT`, `EVENT agent_disagreement` | **Real** (`agents/l6`, `agents/r1`) |

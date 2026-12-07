@@ -82,4 +82,4 @@ python3 -m tools.check_l2                                       # automatic lab 
 | Measurements -> L2 | Input | `SimulatedSource` / `LabSource` / `PicoquicSource` | **Simulated** (`--source sim`), **real** (`--source lab` in Mininet), or **stub** (`PicoquicSource`, stage S6) |
 | L1 -> L2 | Input | `RISK` | **Real** (`agents/l1`) or **simulated** (`tools/fake_inputs.py --mode l1`) |
 | L2 -> L1, L3, L4, L5 | Output | `PATH_STATE`, `EVENT` | **Real** (`agents/l1`, `agents/l3`, `agents/l4`, `agents/l5` subscribe) |
-| L2 -> R1 | Output | `EVENT` | **Not implemented yet** (no R1 agent yet) |
+| L2 -> R1 | Output | `EVENT` | **Real** (`agents/r1`, through its relay; `path_degraded` is sent again if it persists) |

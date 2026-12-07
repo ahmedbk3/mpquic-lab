@@ -146,6 +146,20 @@ def apply_params_update(
     ), True, None
 
 
+def expire_params(state: L3State, settings: Settings, now_ms: int) -> L3State:
+    """A PARAMS_UPDATE that is not renewed expires: back to the default values
+    and the default version (report 4.3.6)."""
+    if state.params_expiry_ms is None or now_ms <= state.params_expiry_ms:
+        return state
+    log.info("L3 params_version=%d expired: back to default values", state.params_version)
+    return replace(
+        state,
+        params_version=settings.initial_params_version,
+        params_expiry_ms=None,
+        cost_weights=dict(settings.cost_weights),
+    )
+
+
 def record_proposal(state: L3State, proposal_msg: dict, max_pending: int = 50) -> L3State:
     """Remember a published PROPOSAL msg_id so its VERDICT can be matched."""
     pending = dict(state.pending_proposals)
