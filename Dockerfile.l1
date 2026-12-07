@@ -1,4 +1,6 @@
 # Adds what the L1 agent needs on top of the lab image (no recompilation).
+# This image runs the WHOLE demo with the real L1 (tools/run_demo.py): it also has
+# every library of L2-L6 (pyzmq, jsonschema, psutil, networkx).
 #
 #   docker build -f Dockerfile.l1 -t mpquic-lab:l1 .
 #
@@ -9,4 +11,4 @@
 FROM mpquic-lab:s4
 RUN apt-get update && apt-get install -y --no-install-recommends hping3 nmap ethtool \
     && rm -rf /var/lib/apt/lists/*
-RUN pip3 install --no-cache-dir scikit-learn==1.7.2 pandas joblib pyzmq jsonschema psutil
+RUN pip3 install --no-cache-dir scikit-learn==1.7.2 pandas joblib pyzmq jsonschema psutil networkx

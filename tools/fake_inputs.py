@@ -58,6 +58,7 @@ def _risk_msg(counter, path_id, risk, severity, now_ms, ttl_ms=1500):
             "confidence": 0.85,
             "severity": severity,
             "decision": "degrade" if severity == "high" else "normal",
+            "source": "fake",   # lets the dashboard tell the scripted L1 from the real one
         },
     )
 

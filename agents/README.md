@@ -48,7 +48,7 @@ All agents are independent Python 3.10 processes communicating exclusively via J
 |---|---|---|---|
 | **Shared Bus & Schema** | `common/bus.py`, `common/schema.json` | Done | — |
 | **Shared Cost Function** | `common/cost.py` | Done | — |
-| **L1 (Security Risk)** | `agents/l1/` | Done (needs `merged.csv` or `l1_model.joblib` + `mpquic-lab:l1`) | [agents/l1/README.md](l1/README.md) |
+| **L1 (Security Risk)** | `agents/l1/` | Done, **integrated in `run_demo` (real model by default)**: sources `replay` (merged.csv), `dataset` (lab recording), `lab` (live capture); needs `mpquic-lab:l1` | [agents/l1/README.md](l1/README.md) |
 | **L2 (Path State)** | `agents/l2/` | Done (`SimulatedSource`, `LabSource`; `PicoquicSource` stub for S6) | [agents/l2/README.md](l2/README.md) |
 | **L4 (Admissible Paths)** | `agents/l4/` | Done (static topology; `OFPPortStatus` hook `TODO`) | [agents/l4/README.md](l4/README.md) |
 | **L3 (Traffic Scheduler)** | `agents/l3/` | Done (`LogApplier`; `PicoquicApplier` stub for S6) | [agents/l3/README.md](l3/README.md) |
@@ -63,35 +63,57 @@ All agents are independent Python 3.10 processes communicating exclusively via J
 
 ### Build the Docker image (once)
 ```bash
-docker build -f Dockerfile.l2 -t mpquic-lab:l2 .
-# If running real L1 (with scikit-learn + pandas):
+# Full demo with the REAL L1 (scikit-learn 1.7.2 + pandas + all agent libraries):
 docker build -f Dockerfile.l1 -t mpquic-lab:l1 .
+# Lighter image without scikit-learn (only the scripted fake L1 can run in it):
+docker build -f Dockerfile.l2 -t mpquic-lab:l2 .
 ```
+
+### Which L1 runs (`--l1`)
+
+| `--l1` | What L1 does | Needs |
+|---|---|---|
+| `auto` (default) | real L1: `replay` if `--data` exists, else `dataset` if `--flows` exists, else the fake (warning) | `mpquic-lab:l1` |
+| `replay` | trained model on the **test** flows of `merged.csv`: UDP flood on path 1 from 15 s to 30 s, 1 s burst at 45 s, every 60 s | `-v /PATH/TO/DATA:/data` |
+| `dataset` | trained model on flows **recorded in the Mininet lab** (`results/dataset/*/flows.csv`, from `dataset.py` + `build_dataset.py`), in time order (`--speed`), with ground truth | the `flows.csv` file |
+| `lab` | trained model on a **live capture** of `sA-eth2` / `sB-eth2`; `--traffic` adds QUIC downloads on both paths + a 20 s UDP flood on `--attacked-path` every 60 s | Mininet (no `--no-mininet`) |
+| `fake` | scripted RISK (`tools/fake_inputs.py`), no model | nothing |
+
+If the real L1 cannot start (no model, no scikit-learn, no data) or dies, `run_demo` prints the
+reason and falls back to the fake L1 (`--no-l1-fallback` to stop instead). The dashboard always
+says which L1 is running (green "REAL model" pill or amber "SCRIPTED" pill).
 
 ### Run the full Mininet + Multi-Agent demo in ONE terminal
 ```bash
 docker run --rm -it --privileged -p 8081:8080 \
-  -v /lib/modules:/lib/modules -v "$PWD":/lab -w /lab mpquic-lab:l2 \
-  python3 -m tools.run_demo --scenario dual-fiber --loop-fake-l1
+  -v /lib/modules:/lib/modules -v "$PWD":/lab -v /PATH/TO/DATA:/data -w /lab mpquic-lab:l1 \
+  python3 -m tools.run_demo --scenario dual-fiber
 ```
-Then open **`http://localhost:8081`** in your browser to see the live topology graph (`h1`, `sA`, `sB`, `h2`), RTT/loss/risk/cost, traffic split bars, OpenFlow cookies, and timeline.
+Then open **`http://localhost:8081`** in your browser to see the live topology graph (`h1`, `sA`, `sB`, `h2`), RTT/loss/risk/cost, traffic split bars, OpenFlow cookies, the **L1 panel** and the timelines.
 
-- **Without Mininet** (fast laptop demo using `L2 --source sim` and `L6 FakeBackend`):
+Dashboard, L1 part: which L1 is running, liveness of every agent (L1–L6, R1), per path the full
+`RISK` payload (risk with the hysteresis thresholds 0.30/0.60/0.80, level, decision sent to L3/L4,
+`p_attack`, attack family, flows scored, confidence), the number of `EVENT risk_high`, a risk timeline
+and, for `replay`/`dataset`, L1's alarms compared with the ground truth (TP/FP/FN/TN, precision,
+recall, false-alarm rate).
+
+- **Without Mininet**, real L1 on the lab recording (`L2 --source sim`, `L6 FakeBackend`):
   ```bash
-  docker run --rm -it -p 8081:8080 -v "$PWD":/lab -w /lab mpquic-lab:l2 \
-    python3 -m tools.run_demo --no-mininet --loop-fake-l1
+  docker run --rm -it -p 8081:8080 -v "$PWD":/lab -w /lab mpquic-lab:l1 \
+    python3 -m tools.run_demo --no-mininet --l1 dataset --speed 2
   ```
-- **With real L1** (requires `agents/l1/model/l1_model.joblib` and `merged.csv`):
+- **Real L1 on live traffic** (capture + generated QUIC traffic and UDP floods):
   ```bash
   docker run --rm -it --privileged -p 8081:8080 \
-    -v /lib/modules:/lib/modules -v "$PWD":/lab -v /PATH/TO/DATA:/data -w /lab mpquic-lab:l1 \
-    python3 -m tools.run_demo --scenario dual-fiber --l1 replay --data /data/merged.csv
+    -v /lib/modules:/lib/modules -v "$PWD":/lab -w /lab mpquic-lab:l1 \
+    python3 -m tools.run_demo --scenario dual-fiber --l1 lab --traffic
   ```
+- **Scripted L1** (old behaviour, no model): add `--l1 fake --loop-fake-l1`.
 
 ### Run All Unit Tests
 ```bash
-docker run --rm -v "$PWD":/lab -w /lab mpquic-lab:l2 \
-  python3 -m unittest tests.test_cost tests.test_dashboard \
+docker run --rm -v "$PWD":/lab -w /lab mpquic-lab:l1 \
+  python3 -m unittest tests.test_cost tests.test_dashboard agents.l1.tests.test_l1 \
   agents.l2.tests.test_l2 agents.l3.tests.test_l3 \
   agents.l4.tests.test_l4 agents.l5.tests.test_l5 agents.l6.tests.test_l6 -v
 ```
@@ -186,4 +208,10 @@ When R1 publishes `PARAMS_UPDATE`:
 
 1. **L5 rule priority (`agents/l5/rules.py`)**: Currently uses strict interval intersection (`kept` if empty). In `dual-fiber` (`RTT 10ms vs 16ms`), L3 can sit around `59/41`; if sudden high risk (`>= 0.40`, requiring `>= 80%`) or `available=false` (`100%`) arrives, strict intersection with `stability` (`max_change_points=20`, `[39, 79]`) is empty and L5 locks into `status="kept"`. Resolving the `TODO` (giving `availability` and `security` priority over `stability`) fixes this.
 2. **L4 OpenFlow `OFPPortStatus` (`agents/l4/graph.py`)**: Wire OS-Ken switch port-status events into `apply_port_status(...)` so physical link cuts trigger `EVENT topology_change` directly without waiting for L2's `missed_limit`.
-3. **L6 `block_removed_paths` (`agents/l6/config.py`)**: Default `False` deletes L6 rules on removed paths without installing `drop` so pings and L1/L2 probes survive. Confirm with the team whether removed paths should remain observable (`False`) or be explicitly dropped (`True`).
+3. **L1 on lab traffic (`agents/l1`)**: the model was trained on `merged.csv` (public CIC flows). On the
+   flows recorded in the Mininet lab (`dual-fiber_attack_s1`) it detects the UDP flood (80/80 flows) but
+   misses the port scan (0/7999 flows) and flags 39 % of the benign TCP flows (mostly ACK-only flows with
+   no payload). With `saturation = 0.2` this drives the risk of both paths to "abandon" with normal traffic:
+   `--l1 dataset` shows it in the dashboard (false-alarm rate). Retrain on the lab dataset (README of L1,
+   "Not done yet") before relying on `--l1 lab`.
+4. **L6 `block_removed_paths` (`agents/l6/config.py`)**: Default `False` deletes L6 rules on removed paths without installing `drop` so pings and L1/L2 probes survive. Confirm with the team whether removed paths should remain observable (`False`) or be explicitly dropped (`True`).

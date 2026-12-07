@@ -4,12 +4,27 @@ Starts Mininet + OS-Ken (optional), ZeroMQ bus proxy, live web dashboard,
 L2, L4, L5, L3, L6, and L1 (real or scripted fake L1) in one terminal, and
 shuts everything down cleanly on Ctrl+C or after --duration seconds.
 
+L1 modes (--l1):
+    auto     real L1 with the first data found: replay (--data merged.csv), else
+             dataset (--flows, lab recording), else the scripted fake (with a warning)
+    replay   real L1 (trained model) on the test flows of merged.csv
+    dataset  real L1 on flows recorded in the Mininet lab (build_dataset.py flows.csv)
+    lab      real L1 on a live capture of sA-eth2 / sB-eth2 (needs Mininet);
+             add --traffic to generate QUIC on both paths + a periodic UDP flood
+    fake     scripted RISK values (tools/fake_inputs.py), no model needed
+The real L1 needs the mpquic-lab:l1 image (Dockerfile.l1: scikit-learn 1.7.2, pandas).
+If it cannot start or dies, run_demo falls back to the fake L1 (unless --no-l1-fallback);
+the dashboard always shows which L1 is running.
+
 Examples:
-    # Full Mininet lab + OVS + all agents + web UI on http://localhost:8080
+    # Full Mininet lab + OVS + all agents + real L1 + web UI on http://localhost:8080
     python3 -m tools.run_demo --scenario dual-fiber
 
+    # Real L1 on a live capture, with generated traffic and attacks
+    python3 -m tools.run_demo --scenario dual-fiber --l1 lab --traffic
+
     # Without Mininet (simulated L2 + FakeBackend L6, no --privileged needed)
-    python3 -m tools.run_demo --no-mininet --duration 15
+    python3 -m tools.run_demo --no-mininet --l1 dataset --speed 2
 """
 import argparse
 import os
@@ -48,16 +63,86 @@ def _stop_all(procs: List[subprocess.Popen]) -> None:
                 p.kill()
 
 
+MODEL_PATH = os.path.join("agents", "l1", "model", "l1_model.joblib")
+
+
+def _real_l1_problem(py: str) -> str:
+    """Why the real L1 cannot run in this container ('' if it can)."""
+    if not os.path.exists(MODEL_PATH):
+        return "no trained model at %s (python3 -m agents.l1.train)" % MODEL_PATH
+    check = subprocess.run([py, "-c", "import sklearn, pandas, joblib"], capture_output=True)
+    if check.returncode != 0:
+        return ("scikit-learn/pandas missing: use the mpquic-lab:l1 image "
+                "(docker build -f Dockerfile.l1 -t mpquic-lab:l1 .)")
+    return ""
+
+
+def resolve_l1_mode(args, py: str) -> str:
+    """Pick the L1 mode to run; prints why when it is not the one asked for."""
+    mode = args.l1
+    if mode == "fake":
+        return mode
+    problem = _real_l1_problem(py)
+    if problem:
+        if args.no_l1_fallback:
+            sys.exit("error: real L1 unavailable: %s" % problem)
+        print("[L1] WARNING real L1 unavailable: %s -> using the scripted fake L1" % problem,
+              flush=True)
+        return "fake"
+    if mode == "auto":
+        if os.path.exists(args.data):
+            mode = "replay"
+        elif os.path.exists(args.flows):
+            mode = "dataset"
+        else:
+            print("[L1] WARNING no data for the real L1 (%s, %s) -> scripted fake L1. "
+                  "Mount merged.csv on /data or use --l1 lab." % (args.data, args.flows), flush=True)
+            return "fake"
+    if mode == "replay" and not os.path.exists(args.data):
+        sys.exit("error: --l1 replay needs merged.csv (--data %s not found)" % args.data)
+    if mode == "dataset" and not os.path.exists(args.flows):
+        sys.exit("error: --l1 dataset needs a lab flows.csv (--flows %s not found)" % args.flows)
+    if mode == "lab" and args.no_mininet:
+        sys.exit("error: --l1 lab captures the Mininet switch ports: remove --no-mininet")
+    return mode
+
+
+def l1_command(py: str, mode: str, args) -> List[str]:
+    cmd = [py, "-m", "agents.l1.l1_agent", "--source", mode]
+    if mode == "replay":
+        cmd += ["--data", args.data, "--attacked-path", str(args.attacked_path)]
+    elif mode == "dataset":
+        cmd += ["--flows", args.flows, "--speed", str(args.speed)]
+    return cmd
+
+
+def _tail(path: str, n: int = 8) -> str:
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-n:])
+    except OSError:
+        return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="One-command launcher for the MPQUIC agents")
     parser.add_argument("--scenario", default="dual-fiber",
                         choices=["dual-fiber", "eth-wifi", "sat-terr", "cellular", "adsl"])
     parser.add_argument("--no-mininet", action="store_true",
                         help="run with L2 --source sim and L6 --backend fake (no Mininet)")
-    parser.add_argument("--l1", choices=["fake", "replay", "lab"], default="fake",
-                        help="fake: scripted RISK; replay/lab: real L1 agent")
+    parser.add_argument("--l1", choices=["auto", "replay", "dataset", "lab", "fake"], default="auto",
+                        help="which L1 to run (see the module docstring); default auto = real L1")
     parser.add_argument("--data", default="/data/merged.csv",
-                        help="merged.csv path when --l1 replay")
+                        help="merged.csv path for --l1 replay")
+    parser.add_argument("--flows", default="results/dataset/merged_dual-fiber/flows.csv",
+                        help="lab flows.csv for --l1 dataset")
+    parser.add_argument("--speed", type=float, default=1.0, help="--l1 dataset: replay speed")
+    parser.add_argument("--attacked-path", type=int, default=1, choices=[0, 1],
+                        help="--l1 replay / --traffic: path that gets the attack")
+    parser.add_argument("--traffic", action="store_true",
+                        help="--l1 lab: QUIC downloads on both paths + UDP flood every 60 s")
+    parser.add_argument("--no-l1-fallback", action="store_true",
+                        help="stop instead of falling back to the fake L1")
     parser.add_argument("--port", type=int, default=8080, help="web dashboard port (0 disables)")
     parser.add_argument("--step", type=float, default=0.25, help="L3 decision step in seconds")
     parser.add_argument("--duration", type=float, default=0,
@@ -121,23 +206,29 @@ def main():
         spawn("l6", [py, "-m", "agents.l6.l6_agent", "--backend", l6_backend])
         time.sleep(0.8)
 
-        # 5. L1 (real or fake scripted)
-        if args.l1 == "replay":
-            spawn("l1", [py, "-m", "agents.l1.l1_agent", "--source", "replay", "--data", args.data])
-        elif args.l1 == "lab":
-            spawn("l1", [py, "-m", "agents.l1.l1_agent", "--source", "lab"])
-        else:
-            def start_fake_l1():
-                return subprocess.Popen(
-                    [py, "-m", "tools.fake_inputs", "--mode", "l1",
-                     "--low-s", "2.5", "--high-s", "3.5", "--recover-s", "3.0"],
-                    stdout=open("/tmp/mpquic-logs/fake_l1.log", "w"),
-                    stderr=subprocess.STDOUT,
-                )
+        # 5. L1 (real agent with the trained model, or scripted fake as a fallback)
+        def start_fake_l1():
+            return subprocess.Popen(
+                [py, "-m", "tools.fake_inputs", "--mode", "l1",
+                 "--low-s", "2.5", "--high-s", "3.5", "--recover-s", "3.0"],
+                stdout=open("/tmp/mpquic-logs/fake_l1.log", "a"),
+                stderr=subprocess.STDOUT,
+            )
+
+        l1_mode = resolve_l1_mode(args, py)
+        l1_proc = fake_proc = None
+        loop_fake = args.loop_fake_l1
+        if l1_mode == "fake":
             fake_proc = start_fake_l1()
             procs.append(fake_proc)
             print("[start] fake_l1      pid=%d  (scripted RISK: low -> high -> low)" % fake_proc.pid,
                   flush=True)
+        else:
+            l1_proc = spawn("l1", l1_command(py, l1_mode, args))
+            print("[L1] real agent, source=%s (model %s)" % (l1_mode, MODEL_PATH), flush=True)
+            if l1_mode == "lab" and args.traffic:
+                spawn("traffic", [py, "-m", "agents.l1.lab_traffic", "plan",
+                                  "--path", str(args.attacked_path)])
 
         # 6. Stream bus monitor summary in this foreground terminal
         mon_proc = subprocess.Popen(
@@ -150,7 +241,18 @@ def main():
         while not stop["now"]:
             if args.duration and (time.monotonic() - started) >= args.duration:
                 break
-            if args.l1 == "fake" and args.loop_fake_l1 and fake_proc.poll() is not None:
+            if l1_proc is not None and l1_proc.poll() is not None:
+                print("\n[L1] real agent exited (code %s). Last lines of /tmp/mpquic-logs/l1.log:\n%s"
+                      % (l1_proc.returncode, _tail("/tmp/mpquic-logs/l1.log")), flush=True)
+                l1_proc = None
+                if args.no_l1_fallback:
+                    break
+                print("[L1] falling back to the scripted fake L1 (dashboard shows SCRIPTED)",
+                      flush=True)
+                fake_proc = start_fake_l1()
+                procs.append(fake_proc)
+                loop_fake = True
+            if fake_proc is not None and loop_fake and fake_proc.poll() is not None:
                 fake_proc = start_fake_l1()
                 procs.append(fake_proc)
             time.sleep(0.3)

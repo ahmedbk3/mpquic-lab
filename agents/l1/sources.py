@@ -6,7 +6,17 @@ ReplaySource : flows taken from the TEST part of merged.csv (never used for
                  0-15 s normal, 15-30 s UDP flood, 30-45 s normal,
                  45-46 s one isolated burst (false-positive test), 46-60 s normal.
                The other path always carries normal traffic.
-LabSource    : flows of the real Mininet lab (capture + CICFlowMeter). Next step.
+DatasetReplaySource : flows recorded IN THE MININET LAB by dataset.py / build_dataset.py
+               (results/dataset/<run>/flows.csv: the 22 features + path_id + timestamp
+               + labels). They are replayed in their real time order (optionally faster),
+               on the path where they were captured, and loop at the end of the file.
+               The ground truth of each window (attack family or benign) is attached
+               to the window, so the dashboard can compare it with L1's decision.
+LabSource    : flows of the real Mininet lab (live capture + CICFlowMeter features).
+
+Every source sets two attributes on each window DataFrame (df.attrs):
+  "single_packet_flows" : {protocol: count} (live capture only)
+  "ground_truth"        : attack family seen in the window, "benign", or absent if unknown
 """
 import numpy as np
 import pandas as pd
@@ -27,6 +37,7 @@ class ReplaySource:
         if self.attack.empty:
             raise ValueError("no test flows of family %r in %s" % (attack_family, data_csv))
         self.attacked_path = attacked_path
+        self.attack_family = attack_family
         self.benign_per_s = benign_per_s
         self.attack_per_s = attack_per_s
         self.rng = np.random.default_rng(seed)
@@ -39,14 +50,88 @@ class ReplaySource:
     def _pick(self, pool, n):
         return pool.iloc[self.rng.integers(0, len(pool), n)]
 
+    name = "replay"
+
     def read_all(self, path_ids, elapsed_s, period_s):
         """Flows seen on each path during the window ending at elapsed_s."""
         windows = {}
         for pid in path_ids:
             parts = [self._pick(self.benign, int(self.benign_per_s * period_s))]
-            if pid == self.attacked_path and self.under_attack(elapsed_s - period_s / 2):
+            attacked = pid == self.attacked_path and self.under_attack(elapsed_s - period_s / 2)
+            if attacked:
                 parts.append(self._pick(self.attack, int(self.attack_per_s * period_s)))
             windows[pid] = pd.concat(parts, ignore_index=True)
+            windows[pid].attrs["ground_truth"] = self.attack_family if attacked else "benign"
+        return windows
+
+
+class DatasetReplaySource:
+    """Replays flows recorded in the Mininet lab (build_dataset.py output), in time order.
+
+    A flow is delivered in the window that contains its timestamp (the flow start, as
+    written by build_dataset.py), on the path where it was captured. `speed` > 1 plays
+    the recording faster (speed 2 = a 10-minute run replayed in 5 minutes). At the end
+    of the recording the replay starts again from the beginning.
+    """
+
+    name = "dataset"
+
+    def __init__(self, flows_csv, speed=1.0, start_s=0.0):
+        cols = config.FEATURES + ["Protocol", "path_id", "timestamp", "Label", "family",
+                                  "is_attack", "run_id"]
+        df = pd.read_csv(flows_csv, usecols=lambda c: c in cols, low_memory=False)
+        missing = [c for c in config.FEATURES + ["path_id", "timestamp"] if c not in df.columns]
+        if missing:
+            raise ValueError("%s is not a lab flows.csv (missing columns %s)" % (flows_csv, missing))
+        if df.empty:
+            raise ValueError("no flows in %s" % flows_csv)
+        if "Protocol" not in df.columns:
+            df["Protocol"] = 6
+        if "is_attack" not in df.columns:
+            df["is_attack"] = 0
+        if "family" not in df.columns:
+            df["family"] = np.where(df["is_attack"] == 1, "attack", "benign")
+        # merged files hold several runs one after the other: put the runs end to end
+        # (each run keeps its own time line) so the replay does not jump between them.
+        df = df.sort_values(["run_id", "timestamp"] if "run_id" in df.columns else ["timestamp"])
+        if "run_id" in df.columns:
+            offset, rel = 0.0, []
+            for _run, part in df.groupby("run_id", sort=False):
+                t = part["timestamp"] - part["timestamp"].min()
+                rel.append(t + offset)
+                offset += float(t.max()) + 5.0      # 5 s gap between two runs
+            df["t_rel"] = pd.concat(rel)
+        else:
+            df["t_rel"] = df["timestamp"] - df["timestamp"].min()
+        self.flows = df.sort_values("t_rel").reset_index(drop=True)
+        self.times = self.flows["t_rel"].to_numpy()
+        self.duration = float(self.times[-1]) + 1.0
+        self.speed = float(speed)
+        self.start_s = float(start_s)
+        self.runs = list(df["run_id"].unique()) if "run_id" in df.columns else []
+
+    def position(self, elapsed_s):
+        """Time in the recording (seconds) that corresponds to elapsed_s of replay."""
+        return (self.start_s + elapsed_s * self.speed) % self.duration
+
+    def read_all(self, path_ids, elapsed_s, period_s):
+        end = self.position(elapsed_s)
+        start = end - period_s * self.speed
+        if start >= 0:
+            lo, hi = np.searchsorted(self.times, [start, end])
+            chunk = self.flows.iloc[lo:hi]
+        else:   # the window wraps around the end of the recording
+            lo = np.searchsorted(self.times, start + self.duration)
+            hi = np.searchsorted(self.times, end)
+            chunk = pd.concat([self.flows.iloc[lo:], self.flows.iloc[:hi]])
+        windows = {}
+        for pid in path_ids:
+            flows = chunk[chunk["path_id"] == pid].reset_index(drop=True)
+            attacks = flows.loc[flows["is_attack"] == 1, "family"]
+            flows.attrs["ground_truth"] = (attacks.value_counts().index[0]
+                                           if len(attacks) else "benign")
+            flows.attrs["replay_position_s"] = round(end, 1)
+            windows[pid] = flows
         return windows
 
 
@@ -59,6 +144,8 @@ class LabSource:
     had packets during the period, plus the number of single-packet flows.
     Must run as root in the SAME container as lab.py (the switch ports live there).
     """
+
+    name = "lab"
 
     def __init__(self, ifaces=None):
         import os
