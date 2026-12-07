@@ -13,3 +13,6 @@ demo_token_store.bin
 venv/
 .venv/
 handover/
+__pycache__/
+*.pyc
+*.jsonl
