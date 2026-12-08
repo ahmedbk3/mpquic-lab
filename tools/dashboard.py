@@ -41,7 +41,8 @@ def l1_mode_of(payload: dict) -> str:
 class StateStore:
     """Thread-safe snapshot of the latest state from all agents on the bus."""
 
-    def __init__(self, max_events: int = 40, max_history: int = 80, max_l1_history: int = 240):
+    def __init__(self, max_events: int = 200, max_history: int = 160, max_l1_history: int = 240,
+                 max_path_history: int = 240):
         self._lock = threading.Lock()
         self.started_ms = int(time.time() * 1000)
         self.msg_count = 0
@@ -61,6 +62,29 @@ class StateStore:
         self.l1_risk_high_count = 0
         # liveness of every agent (sender -> last message)
         self.agents: Dict[str, dict] = {}
+        # L2 path metrics over time (one row per PATH_STATE tick) and L5 verdict counts
+        self.path_history: Deque[dict] = deque(maxlen=max_path_history)
+        self.verdict_counts: Dict[str, int] = {}
+
+    def _event(self, kind: str, sender: Optional[str], summary: str) -> None:
+        self.events.appendleft({"time": time.strftime("%H:%M:%S"), "kind": kind,
+                                "sender": sender, "summary": summary})
+
+    def _ingest_path_state(self, message: dict, payload: dict, now: int) -> None:
+        pid = str(payload.get("path_id"))
+        ts = message.get("timestamp")
+        if self.path_history and self.path_history[-1]["ts"] == ts:
+            row = self.path_history[-1]
+        else:
+            prev = self.path_history[-1] if self.path_history else {}
+            row = {"ts": ts, "t_s": round((now - self.started_ms) / 1000.0, 1)}
+            for t in ("0", "1"):
+                for k in ("rtt", "loss", "bw"):
+                    row[k + t] = prev.get(k + t)
+            self.path_history.append(row)
+        row["rtt" + pid] = payload.get("rtt")
+        row["loss" + pid] = payload.get("loss")
+        row["bw" + pid] = payload.get("bandwidth")
 
     def _ingest_risk(self, message: dict, payload: dict, now: int) -> None:
         pid = payload.get("path_id")
@@ -123,6 +147,7 @@ class StateStore:
                         "available": payload.get("available"),
                         "timestamp": message.get("timestamp"),
                     }
+                    self._ingest_path_state(message, payload, now)
             elif kind == "RISK":
                 self._ingest_risk(message, payload, now)
             elif kind == "ADMISSIBLE_PATHS":
@@ -156,6 +181,8 @@ class StateStore:
                 split = payload.get("split", {})
                 r0 = (self.risks.get("0") or {}).get("risk") or 0.0
                 r1 = (self.risks.get("1") or {}).get("risk") or 0.0
+                status = payload.get("status") or "unknown"
+                self.verdict_counts[status] = self.verdict_counts.get(status, 0) + 1
                 self.history.append({
                     "t_s": round((now - self.started_ms) / 1000.0, 1),
                     "s0": split.get("0", 50),
@@ -165,15 +192,9 @@ class StateStore:
                     "status": payload.get("status"),
                 })
                 if payload.get("status") != "approved":
-                    self.events.appendleft({
-                        "time": time.strftime("%H:%M:%S"),
-                        "kind": "VERDICT",
-                        "summary": "%s -> %s (violated: %s)" % (
-                            payload.get("status"),
-                            split,
-                            ", ".join(payload.get("violated_rules", [])) or "none",
-                        ),
-                    })
+                    self._event("VERDICT", message.get("sender"), "%s -> %s (violated: %s)" % (
+                        payload.get("status"), split,
+                        ", ".join(payload.get("violated_rules", [])) or "none"))
             elif kind == "EXEC_REPORT":
                 previous = self.last_exec
                 self.last_exec = {
@@ -187,13 +208,8 @@ class StateStore:
                 changed = (previous is None
                            or previous.get("installed_rules") != payload.get("installed_rules", []))
                 if payload.get("success") is False or changed:
-                    self.events.appendleft({
-                        "time": time.strftime("%H:%M:%S"),
-                        "kind": "EXEC_REPORT",
-                        "summary": "success=%s rules=%s" % (
-                            payload.get("success"), payload.get("installed_rules", [])
-                        ),
-                    })
+                    self._event("EXEC_REPORT", message.get("sender"), "success=%s rules=%s" % (
+                        payload.get("success"), payload.get("installed_rules", [])))
             elif kind == "EVENT":
                 event = payload.get("event")
                 summary = "%s (path=%s, severity=%s)" % (
@@ -206,12 +222,7 @@ class StateStore:
                         summary += " risk=%.2f" % ctx_risk["risk"]
                     if family and family != "benign":
                         summary += " family=%s" % family
-                self.events.appendleft({
-                    "time": time.strftime("%H:%M:%S"),
-                    "kind": "EVENT",
-                    "sender": message.get("sender"),
-                    "summary": summary,
-                })
+                self._event("EVENT", message.get("sender"), summary)
 
     def snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -235,387 +246,714 @@ class StateStore:
                 "last_exec": self.last_exec,
                 "events": list(self.events),
                 "history": list(self.history),
+                "path_history": list(self.path_history),
+                "verdict_counts": dict(self.verdict_counts),
             }
 
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>MPQUIC Multi-Agent SDN Routing</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MPQUIC Risk-Aware Multi-Agent SDN Routing</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --border: #334155;
-    --text: #e2e8f0; --muted: #94a3b8;
-    --ok: #22c55e; --warn: #f59e0b; --orange: #fb923c; --bad: #ef4444; --accent: #38bdf8;
-    --p0: #38bdf8; --p1: #a855f7;
+    --bg: #e4eeec; --bg2: #f4efe9;
+    --side: #3f5a55; --side-2: #4a6862; --side-ink: #e9f1ef; --side-muted: #a9bfba;
+    --card: #ffffff; --cream: #fbf7f2; --line: #e9eeed; --dash: #dde5e3;
+    --ink: #2f4a45; --muted: #8b9c98;
+    --gold: #d4a72c; --gold-soft: #f6e7bf;
+    --teal: #3f5a55; --aqua: #6ec6ca; --sage: #9cc5bc; --peach: #f7c59f; --pink: #ebb3b3; --lav: #cca8d8;
+    --p0: #3f5a55; --p1: #d4a72c;
+    --keep: #6fbf9e; --degrade: #f2b36b; --standby: #ee8a63; --abandon: #d95550;
+    --radius: 22px;
+    --shadow: 0 10px 30px rgba(63, 90, 85, 0.08);
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
-  h1 { margin: 0 0 4px 0; font-size: 20px; }
-  .sub { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
-  .wrap { max-width: 1200px; margin: 0 auto; }
-  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-  .card h2 { margin: 0 0 12px 0; font-size: 15px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .full { grid-column: 1 / -1; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
-  .ok { background: rgba(34,197,94,0.18); color: var(--ok); }
-  .warn { background: rgba(245,158,11,0.18); color: var(--warn); }
-  .orange { background: rgba(251,146,60,0.18); color: var(--orange); }
-  .bad { background: rgba(239,68,68,0.18); color: var(--bad); }
-  .info { background: rgba(56,189,248,0.16); color: var(--accent); }
-  .idle { background: rgba(148,163,184,0.14); color: var(--muted); }
-  .topbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
-  .agents { display: flex; gap: 6px; flex-wrap: wrap; }
-  .agent { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; background: rgba(15,23,42,0.55); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #475569; }
-  .dot.live { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
-  .dot.stale { background: var(--warn); }
-  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
-  .kpi-box { background: rgba(15,23,42,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-  .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
-  .kpi-val { font-size: 18px; font-weight: 700; margin-top: 4px; }
-  .split-bar { height: 22px; border-radius: 6px; overflow: hidden; display: flex; background: #0f172a; border: 1px solid var(--border); margin: 8px 0; }
-  .s0 { background: var(--p0); color: #0f172a; font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center; transition: width 0.25s; }
-  .s1 { background: var(--p1); color: #fff; font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center; transition: width 0.25s; }
-  .log { max-height: 300px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
-  .log-row { padding: 5px 0; border-bottom: 1px solid rgba(51,65,85,0.5); }
+  html, body { margin: 0; }
+  body {
+    font-family: "Avenir Next", "Nunito", "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: var(--ink);
+    background: radial-gradient(circle at 0% 0%, rgba(212,167,44,0.28) 0 160px, transparent 161px),
+                radial-gradient(circle at 100% 100%, rgba(156,197,188,0.45) 0 240px, transparent 241px),
+                linear-gradient(135deg, var(--bg) 0%, var(--bg2) 100%);
+    min-height: 100vh; padding: 28px;
+  }
+  .app { max-width: 1320px; margin: 0 auto; display: grid; grid-template-columns: 250px 1fr;
+         background: rgba(255,255,255,0.35); border-radius: 30px; box-shadow: 0 30px 60px rgba(63,90,85,0.12); }
+
+  /* ---- sidebar ---- */
+  .side { background: var(--side); color: var(--side-ink); border-radius: 30px; padding: 26px 0 22px 0;
+          display: flex; flex-direction: column; min-height: calc(100vh - 56px); position: sticky; top: 28px; }
+  .brand { padding: 0 24px 22px 24px; border-bottom: 1px solid rgba(255,255,255,0.08); text-align: center; }
+  .logo { width: 74px; height: 74px; margin: 0 auto 12px auto; border-radius: 50%; display: grid; place-items: center;
+          background: var(--side-2); box-shadow: 0 0 0 4px var(--side), 0 0 0 6px var(--gold); }
+  .brand h1 { font-size: 16px; margin: 0; letter-spacing: 0.06em; text-transform: uppercase; }
+  .brand .sub { font-size: 11.5px; color: var(--side-muted); margin-top: 4px; }
+  .nav { list-style: none; margin: 18px 0; padding: 0; }
+  .nav li { margin: 2px 0 2px 18px; }
+  .nav a { display: flex; align-items: center; gap: 14px; padding: 12px 18px; color: var(--side-ink); text-decoration: none;
+           font-size: 13.5px; letter-spacing: 0.06em; text-transform: uppercase; border-radius: 24px 0 0 24px; cursor: pointer; }
+  .nav a svg { width: 20px; height: 20px; stroke: var(--gold); fill: none; stroke-width: 1.7; flex: none; }
+  .nav a:hover { background: rgba(255,255,255,0.06); }
+  .nav a.active { background: var(--bg); color: var(--ink); font-weight: 700; position: relative; }
+  .nav .badge { margin-left: auto; min-width: 20px; height: 20px; border-radius: 10px; background: var(--gold); color: #fff;
+                font-size: 11px; display: grid; place-items: center; padding: 0 6px; font-weight: 700; }
+  .side-label { font-size: 11px; color: var(--gold); letter-spacing: 0.12em; text-transform: uppercase; padding: 0 26px; margin: 10px 0 12px 0; }
+  .agents { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 22px; }
+  .agent { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700;
+           background: var(--side-2); color: var(--side-muted); border: 2px solid var(--side-2); position: relative; }
+  .agent.live { color: #fff; border-color: var(--keep); }
+  .agent.stale { color: #fff; border-color: var(--degrade); }
+  .agent.live::after, .agent.stale::after { content: ""; position: absolute; right: -1px; bottom: 1px; width: 10px; height: 10px; border-radius: 50%;
+           background: var(--keep); border: 2px solid var(--side); }
+  .agent.stale::after { background: var(--degrade); }
+  .mode { margin: 18px 22px 0 22px; padding: 12px 14px; border-radius: 16px; background: var(--side-2); font-size: 12px; line-height: 1.4; }
+  .mode b { display: block; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 4px; }
+  .mode.real b { color: var(--keep); }
+  .mode.fake b { color: var(--gold); }
+  .mode.silent b { color: var(--pink); }
+  .side-foot { margin-top: auto; padding: 16px 26px 0 26px; font-size: 11px; color: var(--side-muted); }
+
+  /* ---- main ---- */
+  .main { padding: 26px 28px 30px 28px; min-width: 0; }
+  .head { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; gap: 16px; }
+  .head h2 { margin: 0; font-size: 24px; }
+  .head .muted { font-size: 13px; }
   .muted { color: var(--muted); }
-  .l1-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .l1-path { background: rgba(15,23,42,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-  .l1-path h3 { margin: 0 0 10px 0; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
-  .gauge { position: relative; height: 16px; border-radius: 5px; background: #0b1220; border: 1px solid var(--border); overflow: hidden; }
-  .gauge-fill { height: 100%; width: 0%; transition: width 0.3s, background 0.3s; }
-  .gauge-mark { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(226,232,240,0.45); }
-  .gauge-scale { position: relative; height: 14px; font-size: 10px; color: var(--muted); }
-  .gauge-scale span { position: absolute; transform: translateX(-50%); }
-  .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
-  .kv div { font-size: 12px; }
-  .kv b { display: block; font-size: 15px; margin-top: 2px; }
-  .det { margin-top: 12px; font-size: 12px; display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
-  .note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-bottom: 20px; }
+  .kpi { border-radius: var(--radius); padding: 18px 20px; position: relative; overflow: hidden; min-height: 96px; box-shadow: var(--shadow); }
+  .kpi .lbl { font-size: 13px; opacity: 0.9; position: relative; }
+  .kpi .val { font-size: 25px; font-weight: 800; margin-top: 8px; position: relative; }
+  .kpi .val small { font-size: 12px; font-weight: 600; opacity: 0.85; margin-left: 6px; }
+  .kpi svg.wave { position: absolute; right: -10px; top: 0; width: 70%; height: 100%; opacity: 0.25; }
+  .kpi.gold { background: var(--gold); color: #fff; }
+  .kpi.teal { background: var(--teal); color: #fff; }
+  .kpi.cream { background: var(--card); color: var(--ink); }
+  .kpi.cream svg.wave path { stroke: var(--gold); }
+
+  .tab { display: none; }
+  .tab.active { display: block; animation: fade 0.25s ease; }
+  @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .row { display: grid; gap: 20px; margin-bottom: 20px; }
+  .r-2-1 { grid-template-columns: 2fr 1fr; }
+  .r-1-2 { grid-template-columns: 1fr 2fr; }
+  .r-1-1 { grid-template-columns: 1fr 1fr; }
+  .r-1-1-1 { grid-template-columns: 1fr 1fr 1fr; }
+  .card { background: var(--card); border-radius: var(--radius); padding: 20px 22px; box-shadow: var(--shadow); min-width: 0; }
+  .card.cream { background: var(--cream); }
+  .card h3 { margin: 0 0 4px 0; font-size: 17px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .card .cap { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .pill.keep, .pill.ok, .pill.low { background: #e3f3ec; color: #3b8c6b; }
+  .pill.degrade, .pill.medium, .pill.warn { background: #fcefdc; color: #b9772a; }
+  .pill.standby { background: #fde5da; color: #c4603a; }
+  .pill.abandon, .pill.high, .pill.bad { background: #f9dedd; color: #b83f3b; }
+  .pill.idle { background: #eef2f1; color: var(--muted); }
+  .pill.gold { background: var(--gold-soft); color: #9a7614; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+
+  svg text { font-family: inherit; }
+  .chart { width: 100%; display: block; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; }
+
+  .ring-wrap { display: flex; align-items: center; gap: 18px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 14px; margin-top: 14px; }
+  .stat { background: var(--cream); border-radius: 14px; padding: 10px 12px; }
+  .stat .k { font-size: 11.5px; color: var(--muted); }
+  .stat .v { font-size: 16px; font-weight: 800; margin-top: 3px; }
+
+  .split { height: 30px; border-radius: 15px; overflow: hidden; display: flex; background: var(--line); margin: 10px 0 6px 0; }
+  .split div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: 700; transition: width 0.3s; white-space: nowrap; overflow: hidden; }
+
+  .table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .table th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12px; padding: 8px 8px 10px 8px; }
+  .table td { padding: 11px 8px; border-top: 1.5px dashed var(--dash); vertical-align: middle; }
+  .table td.mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .badge-round { width: 30px; height: 30px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; font-weight: 800; font-size: 11px; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .chip { border: none; background: var(--cream); color: var(--ink); border-radius: 999px; padding: 6px 13px; font-size: 12px; font-weight: 700; cursor: pointer; font-family: inherit; }
+  .chip.on { background: var(--teal); color: #fff; }
+  .scroll { max-height: 560px; overflow-y: auto; }
+  .note { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .confusion { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
+  .confusion div { border-radius: 12px; padding: 8px; text-align: center; font-size: 11px; color: var(--muted); background: var(--cream); }
+  .confusion b { display: block; font-size: 17px; color: var(--ink); }
+  .confusion .bad b { color: var(--abandon); }
+  .confusion .warn b { color: var(--standby); }
+  .empty { color: var(--muted); font-size: 13px; padding: 26px 0; text-align: center; }
+  @media (max-width: 1050px) {
+    .app { grid-template-columns: 1fr; }
+    .side { position: static; min-height: 0; }
+    .kpis, .r-2-1, .r-1-2, .r-1-1, .r-1-1-1 { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>MPQUIC Risk-Aware Multi-Agent SDN Routing</h1>
-  <div class="sub">Live ZeroMQ bus view &mdash; L1 Security &bull; L2 Path State &bull; L4 Graph &bull; L3 Scheduler &bull; L5 Verifier &bull; L6 OpenFlow &mdash; <span id="msg-count">0</span> msgs</div>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="logo">
+        <svg width="40" height="40" viewBox="0 0 40 40"><circle cx="8" cy="20" r="5" fill="#d4a72c"/><circle cx="32" cy="20" r="5" fill="#d4a72c"/>
+          <circle cx="20" cy="9" r="4" fill="#9cc5bc"/><circle cx="20" cy="31" r="4" fill="#9cc5bc"/>
+          <path d="M8 20 L20 9 L32 20 M8 20 L20 31 L32 20" stroke="#e9f1ef" stroke-width="1.6" fill="none"/></svg>
+      </div>
+      <h1>MPQUIC Lab</h1>
+      <div class="sub">Risk-aware multi-agent SDN routing</div>
+    </div>
+    <ul class="nav" id="nav">
+      <li><a data-tab="overview" class="active"><svg viewBox="0 0 24 24"><path d="M3 11 12 4l9 7v9H3z"/><path d="M9 20v-6h6v6"/></svg>Overview</a></li>
+      <li><a data-tab="security"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>L1 Security<span class="badge" id="nav-risk-badge" style="display:none">!</span></a></li>
+      <li><a data-tab="routing"><svg viewBox="0 0 24 24"><path d="M4 6h10a4 4 0 0 1 0 8H8a4 4 0 0 0 0 8h12"/><circle cx="4" cy="6" r="1.5"/><circle cx="20" cy="22" r="1.5"/></svg>Routing</a></li>
+      <li><a data-tab="paths"><svg viewBox="0 0 24 24"><path d="M3 17c4 0 4-10 9-10s5 10 9 10"/><path d="M3 7h3M18 7h3"/></svg>Paths</a></li>
+      <li><a data-tab="events"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>Events<span class="badge" id="nav-ev-badge">0</span></a></li>
+    </ul>
+    <div class="side-label">Active agents</div>
+    <div class="agents" id="agents"></div>
+    <div class="mode" id="mode"><b>L1</b>waiting for RISK...</div>
+    <div class="side-foot"><span id="msg-count">0</span> bus messages</div>
+  </aside>
 
-  <div class="topbar">
-    <span id="l1-mode" class="pill idle">L1: waiting...</span>
-    <div id="agents" class="agents"></div>
-  </div>
+  <main class="main">
+    <div class="head">
+      <div><h2 id="page-title">Overview</h2><div class="muted" id="page-sub">Live view of the ZeroMQ bus</div></div>
+      <div class="muted" id="clock"></div>
+    </div>
 
-  <div class="kpi">
-    <div class="kpi-box"><div class="kpi-label">Applied Split (L5 Verdict)</div><div class="kpi-val" id="kpi-split">-- / --</div></div>
-    <div class="kpi-box"><div class="kpi-label">Verdict Status</div><div class="kpi-val" id="kpi-status">--</div></div>
-    <div class="kpi-box"><div class="kpi-label">Highest Path Risk (L1)</div><div class="kpi-val" id="kpi-risk">--</div></div>
-    <div class="kpi-box"><div class="kpi-label">L6 OpenFlow Rules</div><div class="kpi-val" id="kpi-rules" style="font-size:14px">--</div></div>
-  </div>
+    <div class="kpis">
+      <div class="kpi gold"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 70 C40 40 70 90 110 55 S170 30 200 50" stroke="#fff" fill="none" stroke-width="1.5"/><path d="M0 85 C50 60 80 100 120 70 S180 50 200 70" stroke="#fff" fill="none" stroke-width="1.5"/></svg>
+        <div class="lbl">Applied split (L5)</div><div class="val" id="kpi-split">-- / --</div></div>
+      <div class="kpi teal"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 60 C30 30 80 80 120 45 S180 25 200 40" stroke="#fff" fill="none" stroke-width="1.5"/><path d="M0 80 C40 55 90 95 130 65 S185 45 200 60" stroke="#fff" fill="none" stroke-width="1.5"/></svg>
+        <div class="lbl">Verdict status</div><div class="val" id="kpi-status">--</div></div>
+      <div class="kpi teal"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 65 C35 35 75 85 115 50 S175 30 200 45" stroke="#fff" fill="none" stroke-width="1.5"/><path d="M0 85 C45 60 85 100 125 70 S180 50 200 65" stroke="#fff" fill="none" stroke-width="1.5"/></svg>
+        <div class="lbl">Highest path risk (L1)</div><div class="val" id="kpi-risk">--</div></div>
+      <div class="kpi cream"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 70 C40 40 70 90 110 55 S170 30 200 50" fill="none" stroke-width="1.5"/></svg>
+        <div class="lbl muted">OpenFlow rules (L6)</div><div class="val" id="kpi-rules" style="font-size:16px">--</div></div>
+    </div>
 
-  <div class="grid">
-    <div class="card">
-      <h2>Live Topology &amp; Traffic Split</h2>
-      <svg viewBox="0 0 760 290" width="100%" style="background:#0b1220;border-radius:8px;border:1px solid #334155">
-        <line id="p0-l1" x1="110" y1="145" x2="380" y2="70" stroke="#22c55e" stroke-width="6" stroke-linecap="round"/>
-        <line id="p0-l2" x1="380" y1="70" x2="650" y2="145" stroke="#22c55e" stroke-width="6" stroke-linecap="round"/>
-        <line id="p1-l1" x1="110" y1="145" x2="380" y2="220" stroke="#22c55e" stroke-width="4" stroke-linecap="round"/>
-        <line id="p1-l2" x1="380" y1="220" x2="650" y2="145" stroke="#22c55e" stroke-width="4" stroke-linecap="round"/>
-
-        <circle cx="90" cy="145" r="34" fill="#1e293b" stroke="#38bdf8" stroke-width="3"/>
-        <text x="90" y="142" text-anchor="middle" fill="#e2e8f0" font-size="16" font-weight="700">h1</text>
-        <text x="90" y="160" text-anchor="middle" fill="#94a3b8" font-size="11">Client</text>
-
-        <rect x="330" y="42" width="100" height="54" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2.5"/>
-        <text x="380" y="66" text-anchor="middle" fill="#e2e8f0" font-size="15" font-weight="700">sA (Path 0)</text>
-        <text id="sa-cookie" x="380" y="84" text-anchor="middle" fill="#94a3b8" font-size="11">10.0.1.0/24</text>
-        <text id="p0-alert" x="445" y="62" fill="#ef4444" font-size="12" font-weight="700"></text>
-
-        <rect x="330" y="194" width="100" height="54" rx="10" fill="#1e293b" stroke="#a855f7" stroke-width="2.5"/>
-        <text x="380" y="218" text-anchor="middle" fill="#e2e8f0" font-size="15" font-weight="700">sB (Path 1)</text>
-        <text id="sb-cookie" x="380" y="236" text-anchor="middle" fill="#94a3b8" font-size="11">10.0.2.0/24</text>
-        <text id="p1-alert" x="445" y="214" fill="#ef4444" font-size="12" font-weight="700"></text>
-
-        <circle cx="670" cy="145" r="34" fill="#1e293b" stroke="#38bdf8" stroke-width="3"/>
-        <text x="670" y="142" text-anchor="middle" fill="#e2e8f0" font-size="16" font-weight="700">h2</text>
-        <text x="670" y="160" text-anchor="middle" fill="#94a3b8" font-size="11">Server</text>
-
-        <text id="p0-label" x="380" y="26" text-anchor="middle" fill="#e2e8f0" font-size="12">Path 0: waiting...</text>
-        <text id="p1-label" x="380" y="274" text-anchor="middle" fill="#e2e8f0" font-size="12">Path 1: waiting...</text>
-      </svg>
-      <div class="note">Link colour = L1 level (green keep &bull; amber degrade &bull; orange standby &bull; red abandon, unavailable or excluded by L4). Width = applied share.</div>
-
-      <div style="margin-top:10px">
-        <div style="display:flex;justify-content:space-between;font-size:12px">
-          <span>Traffic Split Share</span>
-          <span id="proposal-note" class="muted">Proposed: --</span>
+    <!-- ================= OVERVIEW ================= -->
+    <section class="tab active" id="tab-overview">
+      <div class="row r-2-1">
+        <div class="card">
+          <h3>Live topology <span class="muted" style="font-size:12px;font-weight:500">colour = L1 level &bull; width = applied share</span></h3>
+          <div class="cap">h1 reaches h2 over Path 0 (sA) and Path 1 (sB)</div>
+          <svg id="topo" viewBox="0 0 760 300" class="chart"></svg>
         </div>
-        <div class="split-bar">
-          <div id="bar-0" class="s0" style="width:50%">Path 0: 50%</div>
-          <div id="bar-1" class="s1" style="width:50%">Path 1: 50%</div>
+        <div class="card">
+          <h3>Traffic share</h3>
+          <div class="cap" id="share-cap">Applied by L6 after the L5 verdict</div>
+          <svg id="donut" viewBox="0 0 220 220" class="chart" style="max-width:230px;margin:0 auto"></svg>
+          <div class="legend" style="justify-content:center"><span><i style="background:var(--p0)"></i>Path 0</span><span><i style="background:var(--p1)"></i>Path 1</span></div>
         </div>
       </div>
-    </div>
-
-    <div class="card">
-      <h2>Events &amp; Verdicts</h2>
-      <div id="events-log" class="log"><div class="muted">Waiting for messages...</div></div>
-    </div>
-
-    <div class="card full">
-      <h2><span>L1 Security Agent &mdash; risk per path</span><span id="l1-events" class="muted" style="font-size:12px;text-transform:none"></span></h2>
-      <div class="l1-grid">
-        <div class="l1-path" id="l1-p0"></div>
-        <div class="l1-path" id="l1-p1"></div>
+      <div class="row r-1-2">
+        <div class="card cream">
+          <h3>Security at a glance</h3>
+          <div class="cap">Risk R(t) computed by L1 on each path</div>
+          <div style="display:flex;justify-content:space-around;gap:10px" id="mini-rings"></div>
+        </div>
+        <div class="card">
+          <h3>Recent events <a class="pill gold" data-goto="events" style="cursor:pointer">see all</a></h3>
+          <table class="table" id="recent-events"></table>
+        </div>
       </div>
-      <div id="l1-note" class="note"></div>
-    </div>
+    </section>
 
-    <div class="card full">
-      <h2>L1 Risk Timeline <span class="muted" style="font-size:12px;text-transform:none">shaded = ground-truth attack (top: path 0, bottom: path 1; replayed data only)</span></h2>
-      <svg id="risk-chart" viewBox="0 0 1100 180" width="100%" style="background:#0b1220;border-radius:8px;border:1px solid #334155"></svg>
-    </div>
+    <!-- ================= L1 SECURITY ================= -->
+    <section class="tab" id="tab-security">
+      <div class="row r-1-1" id="l1-paths"></div>
+      <div class="row">
+        <div class="card">
+          <h3>Risk timeline <span class="muted" style="font-size:12px;font-weight:500">shaded = ground-truth attack (replayed data only)</span></h3>
+          <div class="cap">L1 Security Agent &mdash; smoothed risk per path, with the hysteresis thresholds of the levels</div>
+          <svg id="risk-chart" class="chart" data-h="260" style="height:260px"></svg>
+          <div class="legend"><span><i style="background:var(--p0)"></i>Path 0 risk</span><span><i style="background:var(--p1)"></i>Path 1 risk</span>
+            <span><i style="background:var(--degrade)"></i>degrade 0.30</span><span><i style="background:var(--standby)"></i>standby 0.60</span><span><i style="background:var(--abandon)"></i>abandon 0.80</span></div>
+        </div>
+      </div>
+      <div class="row r-2-1">
+        <div class="card">
+          <h3>p_attack per window</h3>
+          <div class="cap">Share of suspicious traffic seen by the model in each 0.5 s window (before smoothing)</div>
+          <svg id="pattack-chart" class="chart" data-h="190" style="height:190px"></svg>
+        </div>
+        <div class="card cream">
+          <h3>About this L1</h3>
+          <div class="note" id="l1-note"></div>
+          <div style="margin-top:14px" id="l1-events"></div>
+        </div>
+      </div>
+    </section>
 
-    <div class="card full">
-      <h2>Applied Split (%) Timeline</h2>
-      <svg id="chart" viewBox="0 0 1100 160" width="100%" style="background:#0b1220;border-radius:8px;border:1px solid #334155"></svg>
-    </div>
-  </div>
+    <!-- ================= ROUTING ================= -->
+    <section class="tab" id="tab-routing">
+      <div class="row r-1-1-1">
+        <div class="card" id="card-proposal"></div>
+        <div class="card" id="card-verdict"></div>
+        <div class="card" id="card-exec"></div>
+      </div>
+      <div class="row r-2-1">
+        <div class="card">
+          <h3>Applied split timeline</h3>
+          <div class="cap">Share of traffic per path after each L5 verdict (%)</div>
+          <svg id="split-chart" class="chart" data-h="240" style="height:240px"></svg>
+          <div class="legend"><span><i style="background:var(--p0)"></i>Path 0 share</span><span><i style="background:var(--p1)"></i>Path 1 share</span></div>
+        </div>
+        <div class="card">
+          <h3>L5 verdicts</h3>
+          <div class="cap">Since the dashboard started</div>
+          <svg id="verdict-donut" viewBox="0 0 220 220" class="chart" style="max-width:220px;margin:0 auto"></svg>
+          <div class="legend" style="justify-content:center" id="verdict-legend"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= PATHS ================= -->
+    <section class="tab" id="tab-paths">
+      <div class="row r-1-1" id="path-cards"></div>
+      <div class="row r-1-1">
+        <div class="card">
+          <h3>RTT (ms)</h3><div class="cap">Measured by L2 on each path</div>
+          <svg id="rtt-chart" class="chart" data-h="220" style="height:220px"></svg>
+        </div>
+        <div class="card">
+          <h3>Loss (%)</h3><div class="cap">Measured by L2 on each path</div>
+          <svg id="loss-chart" class="chart" data-h="220" style="height:220px"></svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= EVENTS ================= -->
+    <section class="tab" id="tab-events">
+      <div class="card">
+        <h3>Events &amp; verdicts</h3>
+        <div class="cap">EVENT messages of every agent, non-approved L5 verdicts and L6 rule changes (newest first)</div>
+        <div class="chips" id="ev-chips"></div>
+        <div class="scroll"><table class="table" id="all-events"></table></div>
+      </div>
+    </section>
+  </main>
 </div>
 
 <script>
-const LEVEL_COLOR = {keep: '#22c55e', degrade: '#f59e0b', standby: '#fb923c', abandon: '#ef4444'};
-const LEVEL_CLASS = {keep: 'ok', degrade: 'warn', standby: 'orange', abandon: 'bad'};
-const SEV_CLASS = {low: 'ok', medium: 'warn', high: 'bad'};
-const MODE_TEXT = {
-  replay: ['ok', 'L1: REAL model · replay of merged.csv test flows'],
-  dataset: ['ok', 'L1: REAL model · replay of flows recorded in the Mininet lab'],
-  lab: ['ok', 'L1: REAL model · live capture on sA-eth2 / sB-eth2'],
-  real: ['ok', 'L1: REAL model'],
-  fake: ['warn', 'L1: SCRIPTED (tools/fake_inputs.py, no model)'],
+const C = {p0: '#3f5a55', p1: '#d4a72c', keep: '#6fbf9e', degrade: '#f2b36b', standby: '#ee8a63', abandon: '#d95550',
+           grid: '#eef2f1', muted: '#8b9c98', ink: '#2f4a45', aqua: '#6ec6ca', sage: '#9cc5bc', pink: '#ebb3b3', peach: '#f7c59f'};
+const AGENT_COLOR = {L1: '#d95550', L2: '#6ec6ca', L3: '#3f5a55', L4: '#9cc5bc', L5: '#d4a72c', L6: '#cca8d8', R1: '#ee8a63'};
+const SEV_CLASS = {low: 'low', medium: 'medium', high: 'high'};
+const MODE = {
+  replay: ['real', 'Real model', 'Replay of the merged.csv test flows'],
+  dataset: ['real', 'Real model', 'Replay of flows recorded in the Mininet lab'],
+  lab: ['real', 'Real model', 'Live capture on sA-eth2 / sB-eth2'],
+  real: ['real', 'Real model', ''],
+  fake: ['fake', 'Scripted L1', 'tools/fake_inputs.py, no model'],
 };
+const NOTES = {
+  replay: 'Replay: benign test flows of merged.csv on both paths; UDP flood on the attacked path from 15 s to 30 s and a 1 s burst at 45 s (false-positive test), every 60 s.',
+  dataset: 'Dataset replay: flows recorded in the Mininet lab (build_dataset.py) are scored by the trained model in their real time order. The ground truth comes from the run manifest, so the alarms of L1 can be checked.',
+  lab: 'Live capture: L1 scores the flows seen on the switch port facing h2 of each path. No ground truth in this mode.',
+  fake: 'Scripted L1: fixed RISK values (low, then high on path 1, then low). Start run_demo with --l1 replay, dataset or lab to use the trained model.',
+};
+const TITLES = {
+  overview: ['Overview', 'Live view of the ZeroMQ bus'],
+  security: ['L1 Security Agent', 'Risk of each path estimated from its flows by the trained model'],
+  routing: ['Routing decisions', 'L3 proposes a split, L5 verifies it, L6 installs the OpenFlow rules'],
+  paths: ['Paths', 'L2 measurements and L4 admissible paths'],
+  events: ['Events', 'Everything that happened on the bus'],
+};
+let S = null, tab = 'overview', evFilter = 'all';
+const hover = {}, chartCache = {};
 const fmt = (v, d) => (v == null ? '--' : Number(v).toFixed(d));
-const esc = (t) => String(t).replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+const esc = t => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const $ = id => document.getElementById(id);
 
 function levelOf(rk) {
   if (!rk) return null;
   if (rk.level) return rk.level;
-  // scripted L1 sends no level: derive it from the decision
   return rk.decision === 'remove' ? 'abandon' : (rk.decision === 'degrade' ? 'standby' : 'keep');
 }
-function colorFor(ps, rk, adm) {
-  if (!ps || ps.available === false || !adm) return '#ef4444';
-  const lv = levelOf(rk);
-  return lv ? LEVEL_COLOR[lv] : '#22c55e';
-}
-function fmtPath(pid, ps, rk, adm, act) {
-  const rtt = ps && ps.rtt != null ? ps.rtt.toFixed(1) + 'ms' : '--';
-  const loss = ps && ps.loss != null ? ps.loss.toFixed(1) + '%' : '--';
-  const risk = rk && rk.risk != null ? rk.risk.toFixed(2) : '--';
-  const cost = adm && adm.cost != null ? adm.cost.toFixed(2) : 'excluded';
-  return `Path ${pid} [${act || (adm ? adm.decision : '--')}]: RTT=${rtt} Loss=${loss} Risk=${risk} Cost=${cost}`;
+
+/* ---------- charts ---------- */
+function smooth(pts, top, bottom) {
+  if (!pts.length) return '';
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  const cl = y => Math.min(bottom, Math.max(top, y));
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, cl(p1[1] + (p2[1] - p0[1]) / 6)];
+    const c2 = [p2[0] - (p3[0] - p1[0]) / 6, cl(p2[1] - (p3[1] - p1[1]) / 6)];
+    d += ` C${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  return d;
 }
 
-function renderAgents(agents) {
+function lineChart(id, rows, cfg) {
+  chartCache[id] = [rows, cfg];
+  const svg = $(id);
+  // draw at the real size of the card, so text keeps its size whatever the width
+  const W = Math.max(320, Math.round(svg.clientWidth || svg.parentNode.clientWidth || 600));
+  const H = parseInt(svg.dataset.h || '240', 10);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const L = 46, R = 16, T = 18, B = 28;
+  if (!rows || rows.length < 2) {
+    svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="${C.muted}" font-size="15">${esc(cfg.empty || 'Collecting data...')}</text>`;
+    return;
+  }
+  let yMax = cfg.yMax;
+  if (yMax == null) {
+    yMax = 0;
+    rows.forEach(r => cfg.series.forEach(s => { const v = r[s.key]; if (v != null && v > yMax) yMax = v; }));
+    yMax = yMax <= 0 ? 1 : yMax * 1.15;
+  }
+  const n = rows.length;
+  const x = i => L + (i / (n - 1)) * (W - L - R);
+  const y = v => H - B - (Math.min(yMax, Math.max(0, v)) / yMax) * (H - T - B);
+  let out = '<defs>';
+  cfg.series.forEach((s, k) => {
+    out += `<linearGradient id="${id}-g${k}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="${s.area ? 0.32 : 0}"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0"/></linearGradient>`;
+  });
+  out += '</defs>';
+  // truth bands
+  (cfg.bands || []).forEach(b => {
+    const bw = (W - L - R) / (n - 1);
+    rows.forEach((r, i) => {
+      if (!r[b.key]) return;
+      const y0 = b.half === 'bottom' ? (T + H - B) / 2 : T, h = (H - T - B) / 2;
+      out += `<rect x="${(x(i) - bw / 2).toFixed(1)}" y="${y0.toFixed(1)}" width="${(bw + 0.5).toFixed(1)}" height="${h.toFixed(1)}" fill="${b.color}" opacity="0.16"/>`;
+    });
+  });
+  // grid
+  const ticks = 4;
+  for (let t = 0; t <= ticks; t++) {
+    const v = (yMax * t) / ticks;
+    out += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="${C.grid}" stroke-width="1"/>`;
+    out += `<text x="${L - 10}" y="${y(v) + 4}" text-anchor="end" fill="${C.muted}" font-size="12">${cfg.yFmt ? cfg.yFmt(v) : (yMax < 1 ? v.toFixed(2) : (yMax < 3 ? v.toFixed(1) : v.toFixed(0)))}</text>`;
+  }
+  // x labels (seconds since start)
+  const nx = Math.max(2, Math.min(8, Math.floor(W / 120)));
+  for (let t = 0; t <= nx; t++) {
+    const i = Math.round((t / nx) * (n - 1));
+    if (rows[i] && rows[i].t_s != null) out += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" fill="${C.muted}" font-size="12">${rows[i].t_s.toFixed(0)} s</text>`;
+  }
+  // thresholds
+  (cfg.thresholds || []).forEach(th => {
+    out += `<line x1="${L}" x2="${W - R}" y1="${y(th.v)}" y2="${y(th.v)}" stroke="${th.color}" stroke-width="1.3" stroke-dasharray="5,6"/>`;
+    out += `<text x="${W - R - 4}" y="${y(th.v) - 5}" text-anchor="end" fill="${th.color}" font-size="11" font-weight="700">${th.label}</text>`;
+  });
+  // series
+  cfg.series.forEach((s, k) => {
+    const pts = [];
+    rows.forEach((r, i) => { if (r[s.key] != null) pts.push([x(i), y(r[s.key])]); });
+    if (pts.length < 2) return;
+    const line = smooth(pts, T, H - B);
+    if (s.area) out += `<path d="${line} L${pts[pts.length - 1][0]},${H - B} L${pts[0][0]},${H - B} Z" fill="url(#${id}-g${k})"/>`;
+    out += `<path d="${line}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.6}" ${s.dash ? 'stroke-dasharray="' + s.dash + '"' : ''} stroke-linecap="round"/>`;
+  });
+  // hover marker + bubble
+  const hi = hover[id];
+  if (hi != null && hi < n) {
+    const r = rows[hi], hx = x(hi);
+    out += `<line x1="${hx}" x2="${hx}" y1="${T}" y2="${H - B}" stroke="${C.grid}" stroke-width="2"/>`;
+    const lines = [];
+    cfg.series.forEach(s => {
+      const v = r[s.key];
+      if (v == null) return;
+      out += `<circle cx="${hx}" cy="${y(v)}" r="6" fill="${s.color}" stroke="#fff" stroke-width="2.5"/>`;
+      lines.push([s.color, `${s.label}: ${cfg.vFmt ? cfg.vFmt(v) : v}`]);
+    });
+    const bw = 170, bh = 22 + lines.length * 18;
+    const bx = Math.min(W - R - bw, Math.max(L, hx - bw / 2)), by = T + 4;
+    out += `<g><rect x="${bx}" y="${by}" width="${bw}" height="${bh}" rx="12" fill="${C.ink}"/>`;
+    out += `<text x="${bx + 14}" y="${by + 18}" fill="#fff" font-size="12" font-weight="700">t = ${r.t_s != null ? r.t_s.toFixed(1) : '?'} s</text>`;
+    lines.forEach((l, j) => { out += `<circle cx="${bx + 18}" cy="${by + 32 + j * 18}" r="4" fill="${l[0]}"/><text x="${bx + 28}" y="${by + 36 + j * 18}" fill="#e9f1ef" font-size="12">${esc(l[1])}</text>`; });
+    out += '</g>';
+  }
+  out += `<rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent" class="hit"/>`;
+  svg.innerHTML = out;
+  if (!svg.dataset.bound) {
+    svg.dataset.bound = '1';
+    svg.addEventListener('mousemove', ev => {
+      const [rs] = chartCache[id] || [];
+      if (!rs || rs.length < 2) return;
+      const box = svg.getBoundingClientRect();
+      const px = ((ev.clientX - box.left) / box.width) * W;
+      hover[id] = Math.max(0, Math.min(rs.length - 1, Math.round(((px - L) / (W - L - R)) * (rs.length - 1))));
+      lineChart(id, ...chartCache[id]);
+    });
+    svg.addEventListener('mouseleave', () => { delete hover[id]; if (chartCache[id]) lineChart(id, ...chartCache[id]); });
+  }
+}
+
+function donut(id, parts, center, sub) {
+  const svg = $(id);
+  const total = parts.reduce((a, p) => a + Math.max(0, p.v), 0);
+  const r = 78, cx = 110, cy = 110, circ = 2 * Math.PI * r;
+  let out = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${C.grid}" stroke-width="30"/>`;
+  let off = 0;
+  if (total > 0) parts.forEach(p => {
+    const len = (Math.max(0, p.v) / total) * circ;
+    if (len <= 0) return;
+    out += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${p.color}" stroke-width="${p.w || 30}" stroke-dasharray="${len} ${circ - len}" stroke-dashoffset="${-off}" transform="rotate(-90 ${cx} ${cy})" style="transition:stroke-dasharray .4s"/>`;
+    off += len;
+  });
+  out += `<circle cx="${cx}" cy="${cy}" r="55" fill="#fff"/>`;
+  out += `<text x="${cx}" y="${cy + 2}" text-anchor="middle" font-size="24" font-weight="800" fill="${C.ink}">${esc(center)}</text>`;
+  out += `<text x="${cx}" y="${cy + 22}" text-anchor="middle" font-size="12" fill="${C.muted}">${esc(sub)}</text>`;
+  svg.innerHTML = out;
+}
+
+function ring(value, color, label, size) {
+  const sz = size || 120, r = sz / 2 - 10, c = 2 * Math.PI * r, v = Math.max(0, Math.min(1, value || 0));
+  return `<svg width="${sz}" height="${sz}" viewBox="0 0 ${sz} ${sz}">
+    <circle cx="${sz / 2}" cy="${sz / 2}" r="${r}" fill="none" stroke="${C.grid}" stroke-width="11"/>
+    <circle cx="${sz / 2}" cy="${sz / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="11" stroke-linecap="round"
+      stroke-dasharray="${(v * c).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${sz / 2} ${sz / 2})" style="transition:stroke-dasharray .4s"/>
+    <text x="${sz / 2}" y="${sz / 2 + 4}" text-anchor="middle" font-size="${sz / 5}" font-weight="800" fill="${C.ink}">${value == null ? '--' : v.toFixed(2)}</text>
+    <text x="${sz / 2}" y="${sz / 2 + sz / 6}" text-anchor="middle" font-size="11" fill="${C.muted}">${esc(label)}</text></svg>`;
+}
+
+/* ---------- shared pieces ---------- */
+function renderSide(s) {
   const names = ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1'];
-  document.getElementById('agents').innerHTML = names.map(n => {
-    const a = agents[n];
+  $('agents').innerHTML = names.map(n => {
+    const a = (s.agents || {})[n];
     let cls = '', tip = 'no message yet';
-    if (a) {
-      cls = a.age_ms < 3000 ? 'live' : 'stale';
-      tip = `${a.count} msgs, last ${a.last_type} ${(a.age_ms / 1000).toFixed(1)} s ago`;
-    }
-    return `<span class="agent" title="${tip}"><span class="dot ${cls}"></span>${n}</span>`;
+    if (a) { cls = a.age_ms < 3000 ? 'live' : 'stale'; tip = `${a.count} msgs, last ${a.last_type} ${(a.age_ms / 1000).toFixed(1)} s ago`; }
+    return `<div class="agent ${cls}" title="${esc(tip)}">${n}</div>`;
+  }).join('');
+  const l1 = s.l1 || {}, a1 = (s.agents || {}).L1;
+  const m = MODE[l1.mode];
+  if (m) {
+    const silent = a1 && a1.age_ms > 3000;
+    $('mode').className = 'mode ' + (silent ? 'silent' : m[0]);
+    $('mode').innerHTML = `<b>L1 &middot; ${silent ? 'silent ' + (a1.age_ms / 1000).toFixed(0) + ' s' : m[1]}</b>${esc(m[2])}`;
+  } else {
+    $('mode').className = 'mode';
+    $('mode').innerHTML = '<b>L1</b>waiting for RISK (model loading?)';
+  }
+  $('msg-count').textContent = s.msg_count;
+  $('nav-ev-badge').textContent = (s.events || []).length;
+  const high = ['0', '1'].some(p => (s.risks[p] || {}).severity === 'high');
+  $('nav-risk-badge').style.display = high ? 'grid' : 'none';
+  $('clock').textContent = new Date(s.now_ms || Date.now()).toLocaleTimeString();
+}
+
+function currentSplit(s) {
+  const v = s.last_verdict, p = s.last_proposal;
+  const sp = (v && v.split) || (p && p.split) || {'0': 50, '1': 50};
+  return [sp['0'] ?? 50, sp['1'] ?? 50];
+}
+
+function renderKpis(s) {
+  const [s0, s1] = currentSplit(s);
+  $('kpi-split').innerHTML = `${s0}% / ${s1}%<small>P0 / P1</small>`;
+  const v = s.last_verdict;
+  $('kpi-status').innerHTML = v ? `${esc(v.status)}${v.violated_rules && v.violated_rules.length ? '<small>' + esc(v.violated_rules.join(', ')) + '</small>' : ''}` : '--';
+  const cand = [['0', s.risks['0']], ['1', s.risks['1']]].filter(([, r]) => r && r.risk != null);
+  if (cand.length) {
+    const [pid, rk] = cand.reduce((a, b) => (b[1].risk > a[1].risk ? b : a));
+    $('kpi-risk').innerHTML = `${rk.risk.toFixed(2)}<small>Path ${pid} &middot; ${esc(rk.severity || '')}</small>`;
+  } else $('kpi-risk').textContent = '--';
+  const ex = s.last_exec;
+  $('kpi-rules').innerHTML = ex ? `${esc(ex.installed_rules.join(', ') || 'none')} <span class="pill ${ex.success ? 'ok' : 'bad'}">${ex.success ? 'ok' : 'failed'}</span>` : '--';
+}
+
+function eventRows(evs) {
+  if (!evs.length) return '<tr><td class="empty" colspan="4">No event yet</td></tr>';
+  return '<tr><th></th><th>Time</th><th>Type</th><th>Detail</th></tr>' + evs.map(e => {
+    const who = e.sender || '?';
+    const cls = e.kind === 'VERDICT' ? 'warn' : (e.kind === 'EXEC_REPORT' ? 'idle' : (/risk_high|no_path|path_down/.test(e.summary) ? 'bad' : 'gold'));
+    return `<tr><td style="width:42px"><span class="badge-round" style="background:${AGENT_COLOR[who] || C.muted}">${esc(who)}</span></td>
+      <td class="mono" style="width:80px">${esc(e.time)}</td><td style="width:120px"><span class="pill ${cls}">${esc(e.kind)}</span></td><td>${esc(e.summary)}</td></tr>`;
   }).join('');
 }
 
-function renderL1Path(pid, rk, conf) {
-  const el = document.getElementById('l1-p' + pid);
-  if (!rk) { el.innerHTML = `<h3>Path ${pid}</h3><div class="muted">No RISK from L1 yet.</div>`; return; }
-  const lv = levelOf(rk);
-  const risk = rk.risk || 0;
-  const marks = [0.15, 0.30, 0.40, 0.60, 0.80];
-  const truth = rk.ground_truth;
-  const truthPill = truth == null ? '' :
-    `<span class="pill ${truth === 'benign' ? 'ok' : 'bad'}">truth: ${esc(truth)}</span>`;
-  const fam = rk.attack_family;
-  const famPill = fam == null ? '<span class="muted">--</span>' :
-    `<span class="pill ${fam === 'benign' ? 'ok' : 'bad'}">${esc(fam)}</span>`;
-  let det = '';
-  if (conf) {
-    const tp = conf.tp, fp = conf.fp, fn = conf.fn, tn = conf.tn;
-    const prec = tp + fp ? (100 * tp / (tp + fp)).toFixed(0) + '%' : '--';
-    const rec = tp + fn ? (100 * tp / (tp + fn)).toFixed(0) + '%' : '--';
-    const fpr = fp + tn ? (100 * fp / (fp + tn)).toFixed(0) + '%' : '--';
-    det = `<div class="det"><span class="muted">Alarm vs truth (per tick):</span>
-      <span>TP <b>${tp}</b></span><span>FP <b style="color:${fp ? '#ef4444' : 'inherit'}">${fp}</b></span>
-      <span>FN <b style="color:${fn ? '#f59e0b' : 'inherit'}">${fn}</b></span><span>TN <b>${tn}</b></span>
-      <span class="muted">precision ${prec} &bull; recall ${rec} &bull; false-alarm rate ${fpr}</span></div>`;
-  }
-  el.innerHTML = `
-    <h3><span style="color:${pid === 0 ? '#38bdf8' : '#a855f7'}">Path ${pid} ${pid === 0 ? '(sA)' : '(sB)'}</span>
-      <span>${truthPill} <span class="pill ${LEVEL_CLASS[lv] || 'idle'}">${esc(lv || '--')}</span></span></h3>
-    <div class="gauge"><div class="gauge-fill" style="width:${(risk * 100).toFixed(1)}%;background:${LEVEL_COLOR[lv] || '#38bdf8'}"></div>
-      ${marks.map(m => `<div class="gauge-mark" style="left:${m * 100}%"></div>`).join('')}</div>
-    <div class="gauge-scale">${[0, 0.3, 0.6, 0.8, 1].map(m => `<span style="left:${Math.min(97, Math.max(3, m * 100))}%">${m}</span>`).join('')}</div>
-    <div class="kv">
-      <div class="muted">Risk R(t)<b style="color:var(--text)">${fmt(rk.risk, 3)}</b></div>
-      <div class="muted">p_attack (window)<b style="color:var(--text)">${fmt(rk.p_attack, 2)}</b></div>
-      <div class="muted">Confidence<b style="color:var(--text)">${fmt(rk.confidence, 2)}</b></div>
-      <div class="muted">Severity<b><span class="pill ${SEV_CLASS[rk.severity] || 'idle'}">${esc(rk.severity || '--')}</span></b></div>
-      <div class="muted">Decision &rarr; L3/L4<b style="color:var(--text)">${esc(rk.decision || '--')}</b></div>
-      <div class="muted">Attack family<b>${famPill}</b></div>
-      <div class="muted">Flows scored<b style="color:var(--text)">${rk.flows == null ? '--' : rk.flows}</b></div>
-      <div class="muted">Single-packet flows<b style="color:var(--text)">${rk.single_flows == null ? '--' : rk.single_flows}</b></div>
-      <div class="muted">Last RISK<b style="color:var(--text);font-size:13px">${rk.timestamp ? new Date(rk.timestamp).toLocaleTimeString() : '--'}</b></div>
-    </div>${det}`;
+/* ---------- tabs ---------- */
+function renderOverview(s) {
+  const [s0, s1] = currentSplit(s);
+  const ps = s.path_states, adm = s.admissible, rk = s.risks;
+  const p = s.last_proposal, acts = (p && p.actions) || {};
+  const col = pid => {
+    const st = ps[pid], a = adm[pid];
+    if (!st || st.available === false || !a) return C.abandon;
+    return C[levelOf(rk[pid])] || C.keep;
+  };
+  const lab = pid => {
+    const st = ps[pid], r = rk[pid], a = adm[pid];
+    return `RTT ${st && st.rtt != null ? st.rtt.toFixed(1) + ' ms' : '--'} · loss ${st && st.loss != null ? st.loss.toFixed(1) + '%' : '--'} · risk ${r && r.risk != null ? r.risk.toFixed(2) : '--'} · cost ${a && a.cost != null ? a.cost.toFixed(2) : 'excluded'}`;
+  };
+  const ex = s.last_exec;
+  const rule = sw => (ex && ex.installed_rules && ex.installed_rules.find(x => x.startsWith(sw + '-'))) || 'no L6 rule';
+  const w0 = Math.max(3, s0 / 7), w1 = Math.max(3, s1 / 7);
+  const alert = pid => { const r = rk[pid]; const f = r && r.attack_family; return r && ((f && f !== 'benign') || r.severity === 'high') ? '⚠ ' + (f && f !== 'benign' ? f : 'risk high') : ''; };
+  const dash = pid => (adm[pid] ? '' : 'stroke-dasharray="10,8"');
+  $('topo').innerHTML = `
+    <path d="M110 150 C 220 150, 250 75, 380 75 S 540 150, 650 150" fill="none" stroke="${col('0')}" stroke-width="${w0}" stroke-linecap="round" ${dash('0')} style="transition:all .3s"/>
+    <path d="M110 150 C 220 150, 250 225, 380 225 S 540 150, 650 150" fill="none" stroke="${col('1')}" stroke-width="${w1}" stroke-linecap="round" ${dash('1')} style="transition:all .3s"/>
+    <circle cx="90" cy="150" r="38" fill="#3f5a55"/><text x="90" y="148" text-anchor="middle" fill="#fff" font-size="17" font-weight="800">h1</text><text x="90" y="166" text-anchor="middle" fill="#a9bfba" font-size="11">client</text>
+    <circle cx="670" cy="150" r="38" fill="#3f5a55"/><text x="670" y="148" text-anchor="middle" fill="#fff" font-size="17" font-weight="800">h2</text><text x="670" y="166" text-anchor="middle" fill="#a9bfba" font-size="11">server</text>
+    <rect x="322" y="47" width="116" height="56" rx="18" fill="#fff" stroke="${C.p0}" stroke-width="2.5"/>
+    <text x="380" y="71" text-anchor="middle" fill="${C.ink}" font-size="15" font-weight="800">sA · Path 0</text><text x="380" y="90" text-anchor="middle" fill="${C.muted}" font-size="11">${esc(rule('sA'))}</text>
+    <rect x="322" y="197" width="116" height="56" rx="18" fill="#fff" stroke="${C.p1}" stroke-width="2.5"/>
+    <text x="380" y="221" text-anchor="middle" fill="${C.ink}" font-size="15" font-weight="800">sB · Path 1</text><text x="380" y="240" text-anchor="middle" fill="${C.muted}" font-size="11">${esc(rule('sB'))}</text>
+    <text x="450" y="58" fill="${C.abandon}" font-size="12" font-weight="800">${esc(alert('0'))}</text>
+    <text x="450" y="208" fill="${C.abandon}" font-size="12" font-weight="800">${esc(alert('1'))}</text>
+    <rect x="200" y="6" width="360" height="26" rx="13" fill="#f4f7f6"/><text x="380" y="24" text-anchor="middle" fill="${C.ink}" font-size="12">${esc((acts['0'] ? '[' + acts['0'] + '] ' : '') + lab('0'))}</text>
+    <rect x="200" y="268" width="360" height="26" rx="13" fill="#f4f7f6"/><text x="380" y="286" text-anchor="middle" fill="${C.ink}" font-size="12">${esc((acts['1'] ? '[' + acts['1'] + '] ' : '') + lab('1'))}</text>`;
+  donut('donut', [{v: s0, color: C.p0}, {v: s1, color: C.p1}], `${s0}/${s1}`, s.last_verdict ? 'L5 ' + s.last_verdict.status : 'waiting');
+  $('share-cap').textContent = p ? `L3 proposed ${p.split['0']}/${p.split['1']} · applied after the L5 verdict` : 'Applied by L6 after the L5 verdict';
+  $('mini-rings').innerHTML = ['0', '1'].map(pid => {
+    const r = rk[pid], lv = levelOf(r);
+    return `<div style="text-align:center">${ring(r ? r.risk : null, C[lv] || C.sage, 'Path ' + pid, 130)}
+      <div><span class="pill ${lv || 'idle'}">${esc(lv || 'no data')}</span></div></div>`;
+  }).join('');
+  $('recent-events').innerHTML = eventRows((s.events || []).slice(0, 6));
 }
 
-function drawRiskChart(hist) {
-  const svg = document.getElementById('risk-chart');
-  if (!hist || hist.length < 2) { svg.innerHTML = '<text x="20" y="95" fill="#94a3b8" font-size="13">Waiting for L1 RISK messages...</text>'; return; }
-  const W = 1100, H = 180, padL = 34, padR = 12, padT = 24, padB = 18;
-  const n = hist.length;
-  const x = i => padL + (i / Math.max(1, n - 1)) * (W - padL - padR);
-  const y = v => H - padB - Math.min(1, Math.max(0, v || 0)) * (H - padT - padB);
-  const line = key => hist.map((d, i) => `${x(i).toFixed(1)},${y(d[key]).toFixed(1)}`).join(' ');
-  let bands = '';
-  const bw = (W - padL - padR) / Math.max(1, n - 1);
-  hist.forEach((d, i) => {
-    if (d.atk0) bands += `<rect x="${(x(i) - bw / 2).toFixed(1)}" y="${y(1) - 0}" width="${bw.toFixed(1)}" height="${((H - padT - padB) / 2).toFixed(1)}" fill="rgba(56,189,248,0.16)"/>`;
-    if (d.atk1) bands += `<rect x="${(x(i) - bw / 2).toFixed(1)}" y="${((y(1) + y(0)) / 2).toFixed(1)}" width="${bw.toFixed(1)}" height="${((H - padT - padB) / 2).toFixed(1)}" fill="rgba(239,68,68,0.18)"/>`;
+function renderSecurity(s) {
+  const l1 = s.l1 || {}, conf = l1.confusion || {};
+  $('l1-paths').innerHTML = ['0', '1'].map(pid => {
+    const r = s.risks[pid];
+    const color = pid === '0' ? C.p0 : C.p1;
+    if (!r) return `<div class="card"><h3><span style="color:${color}">Path ${pid}</span></h3><div class="empty">No RISK from L1 yet</div></div>`;
+    const lv = levelOf(r), truth = r.ground_truth, fam = r.attack_family;
+    const c = conf[pid];
+    let cm = '';
+    if (c) {
+      const prec = c.tp + c.fp ? Math.round(100 * c.tp / (c.tp + c.fp)) + '%' : '--';
+      const rec = c.tp + c.fn ? Math.round(100 * c.tp / (c.tp + c.fn)) + '%' : '--';
+      const far = c.fp + c.tn ? Math.round(100 * c.fp / (c.fp + c.tn)) + '%' : '--';
+      cm = `<div class="cap" style="margin:14px 0 0 0">Alarm (decision &ne; normal) vs ground truth, per tick &mdash; precision ${prec} · recall ${rec} · false-alarm rate ${far}</div>
+        <div class="confusion"><div>TP<b>${c.tp}</b></div><div class="${c.fp ? 'bad' : ''}">FP<b>${c.fp}</b></div><div class="${c.fn ? 'warn' : ''}">FN<b>${c.fn}</b></div><div>TN<b>${c.tn}</b></div></div>`;
+    }
+    return `<div class="card">
+      <h3><span style="color:${color}">Path ${pid} &middot; ${pid === '0' ? 'sA' : 'sB'}</span>
+        <span>${truth != null ? `<span class="pill ${truth === 'benign' ? 'ok' : 'bad'}">truth: ${esc(truth)}</span> ` : ''}<span class="pill ${lv}">${esc(lv)}</span></span></h3>
+      <div class="cap">Last RISK at ${r.timestamp ? new Date(r.timestamp).toLocaleTimeString() : '--'}</div>
+      <div class="ring-wrap">${ring(r.risk, C[lv] || C.sage, 'risk R(t)', 140)}
+        <div style="flex:1">
+          <div class="stats" style="margin-top:0">
+            <div class="stat"><div class="k">p_attack</div><div class="v">${fmt(r.p_attack, 2)}</div></div>
+            <div class="stat"><div class="k">confidence</div><div class="v">${fmt(r.confidence, 2)}</div></div>
+            <div class="stat"><div class="k">severity</div><div class="v"><span class="pill ${SEV_CLASS[r.severity] || 'idle'}">${esc(r.severity || '--')}</span></div></div>
+            <div class="stat"><div class="k">decision → L3/L4</div><div class="v">${esc(r.decision || '--')}</div></div>
+            <div class="stat"><div class="k">attack family</div><div class="v"><span class="pill ${fam && fam !== 'benign' ? 'bad' : 'ok'}">${esc(fam || '--')}</span></div></div>
+            <div class="stat"><div class="k">flows · single</div><div class="v">${r.flows == null ? '--' : r.flows} · ${r.single_flows == null ? '--' : r.single_flows}</div></div>
+          </div>
+        </div></div>${cm}</div>`;
+  }).join('');
+  lineChart('risk-chart', l1.history, {
+    yMax: 1, yFmt: v => v.toFixed(1), vFmt: v => Number(v).toFixed(3), empty: 'Waiting for L1 RISK messages...',
+    series: [{key: 'r0', color: C.p0, label: 'Path 0', area: true}, {key: 'r1', color: C.p1, label: 'Path 1', area: true}],
+    thresholds: [{v: 0.3, color: C.degrade, label: 'degrade'}, {v: 0.6, color: C.standby, label: 'standby'}, {v: 0.8, color: C.abandon, label: 'abandon'}],
+    bands: [{key: 'atk0', color: C.p0, half: 'top'}, {key: 'atk1', color: C.abandon, half: 'bottom'}],
   });
-  const thr = [[0.30, '#f59e0b', 'degrade'], [0.60, '#fb923c', 'standby'], [0.80, '#ef4444', 'abandon']]
-    .map(([v, c, t]) => `<line x1="${padL}" y1="${y(v)}" x2="${W - padR}" y2="${y(v)}" stroke="${c}" stroke-dasharray="3,4" stroke-opacity="0.6"/>
-      <text x="${W - padR - 4}" y="${y(v) - 3}" text-anchor="end" fill="${c}" font-size="10">${t} ${v}</text>`).join('');
-  svg.innerHTML = `${bands}
-    <line x1="${padL}" y1="${y(0)}" x2="${W - padR}" y2="${y(0)}" stroke="#334155"/>
-    <text x="${padL - 6}" y="${y(0) + 4}" text-anchor="end" fill="#94a3b8" font-size="10">0</text>
-    <text x="${padL - 6}" y="${y(1) + 4}" text-anchor="end" fill="#94a3b8" font-size="10">1</text>
-    ${thr}
-    <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="${line('r0')}"/>
-    <polyline fill="none" stroke="#a855f7" stroke-width="2.2" points="${line('r1')}"/>
-    <polyline fill="none" stroke="#a855f7" stroke-width="1" stroke-opacity="0.45" points="${line('p1')}"/>
-    <text x="${padL}" y="15" fill="#38bdf8" font-size="11">&#9632; Path 0 risk</text>
-    <text x="${padL + 110}" y="15" fill="#a855f7" font-size="11">&#9632; Path 1 risk</text>
-    <text x="${padL + 220}" y="15" fill="#a855f7" fill-opacity="0.6" font-size="11">&#8212; Path 1 p_attack</text>
-    <text x="${padL + 360}" y="15" fill="#94a3b8" font-size="11">last ${(hist[n - 1].t_s - hist[0].t_s).toFixed(0)} s</text>`;
+  lineChart('pattack-chart', l1.history, {
+    yMax: 1, yFmt: v => v.toFixed(1), vFmt: v => Number(v).toFixed(2), empty: 'Fake L1 sends no p_attack',
+    series: [{key: 'p0', color: C.p0, label: 'Path 0', width: 2}, {key: 'p1', color: C.p1, label: 'Path 1', width: 2}],
+  });
+  $('l1-note').textContent = NOTES[l1.mode] || 'No RISK message yet.';
+  $('l1-events').innerHTML = `<span class="pill gold">EVENT risk_high sent: ${l1.risk_high_events || 0}</span>`;
 }
 
-function drawChart(hist) {
-  const svg = document.getElementById('chart');
-  if (!hist || hist.length < 2) { svg.innerHTML = '<text x="20" y="85" fill="#94a3b8" font-size="13">Collecting timeline...</text>'; return; }
-  const W = 1100, H = 160, pad = 25;
-  const pts = (key, scale) => hist.map((d, i) => {
-    const x = pad + (i / Math.max(1, hist.length - 1)) * (W - 2 * pad);
-    const y = H - pad - (Math.min(100, Math.max(0, (d[key] || 0) * scale)) / 100) * (H - 2 * pad);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(' ');
-  svg.innerHTML = `
-    <line x1="${pad}" y1="${H-pad}" x2="${W-pad}" y2="${H-pad}" stroke="#334155"/>
-    <line x1="${pad}" y1="${pad}" x2="${W-pad}" y2="${pad}" stroke="#334155" stroke-dasharray="4"/>
-    <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${pts('s0', 1)}"/>
-    <polyline fill="none" stroke="#a855f7" stroke-width="2.5" points="${pts('s1', 1)}"/>
-    <polyline fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5,3" stroke-opacity="0.7" points="${pts('r0', 100)}"/>
-    <polyline fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,3" points="${pts('r1', 100)}"/>
-    <text x="${pad}" y="16" fill="#38bdf8" font-size="11">&#9632; Path 0 share (%)</text>
-    <text x="${pad+140}" y="16" fill="#a855f7" font-size="11">&#9632; Path 1 share (%)</text>
-    <text x="${pad+280}" y="16" fill="#38bdf8" font-size="11">- - Path 0 risk (%)</text>
-    <text x="${pad+400}" y="16" fill="#ef4444" font-size="11">- - Path 1 risk (%)</text>
-  `;
+function renderRouting(s) {
+  const p = s.last_proposal, v = s.last_verdict, ex = s.last_exec;
+  const bar = sp => sp ? `<div class="split"><div style="width:${sp['0']}%;background:${C.p0}">${sp['0'] >= 12 ? 'P0 ' + sp['0'] + '%' : ''}</div><div style="width:${sp['1']}%;background:${C.p1}">${sp['1'] >= 12 ? 'P1 ' + sp['1'] + '%' : ''}</div></div>` : '<div class="empty">--</div>';
+  $('card-proposal').innerHTML = `<h3>L3 proposal <span class="pill gold">v${p && p.params_version != null ? p.params_version : '-'}</span></h3>
+    <div class="cap">${p ? esc(p.msg_id) : 'waiting'}</div>${bar(p && p.split)}
+    <div class="stats" style="grid-template-columns:1fr 1fr">${['0', '1'].map(k => `<div class="stat"><div class="k">action path ${k}</div><div class="v">${esc((p && p.actions && p.actions[k]) || '--')}</div></div>`).join('')}</div>`;
+  const st = v ? v.status : null;
+  $('card-verdict').innerHTML = `<h3>L5 verdict ${st ? `<span class="pill ${st === 'approved' ? 'ok' : (st === 'corrected' ? 'warn' : 'bad')}">${esc(st)}</span>` : ''}</h3>
+    <div class="cap">${v ? esc(v.msg_id) + ' → ' + esc(v.in_reply_to) : 'waiting'}</div>${bar(v && v.split)}
+    <div class="stat"><div class="k">violated rules</div><div class="v" style="font-size:14px">${esc(v && v.violated_rules && v.violated_rules.length ? v.violated_rules.join(', ') : 'none')}</div></div>`;
+  $('card-exec').innerHTML = `<h3>L6 OpenFlow ${ex ? `<span class="pill ${ex.success ? 'ok' : 'bad'}">${ex.success ? 'installed' : 'failed'}</span>` : ''}</h3>
+    <div class="cap">${ex ? esc(ex.msg_id) + ' → ' + esc(ex.in_reply_to) : 'waiting'}</div>
+    <table class="table"><tr><th>Switch</th><th>Rule (cookie)</th></tr>${['sA', 'sB'].map(sw => `<tr><td><b>${sw}</b></td><td class="mono">${esc((ex && ex.installed_rules.find(x => x.startsWith(sw + '-'))) || 'none')}</td></tr>`).join('')}</table>`;
+  lineChart('split-chart', s.history, {
+    yMax: 100, yFmt: v => v.toFixed(0) + '%', vFmt: v => v + '%', empty: 'Waiting for L5 verdicts...',
+    series: [{key: 's0', color: C.p0, label: 'Path 0', area: true}, {key: 's1', color: C.p1, label: 'Path 1', area: true}],
+  });
+  const vc = s.verdict_counts || {};
+  const vcol = {approved: C.keep, corrected: C.degrade, kept: C.abandon};
+  const parts = Object.keys(vc).map(k => ({v: vc[k], color: vcol[k] || C.sage, k}));
+  const tot = parts.reduce((a, b) => a + b.v, 0);
+  donut('verdict-donut', parts, String(tot), 'verdicts');
+  $('verdict-legend').innerHTML = parts.map(pt => `<span><i style="background:${pt.color}"></i>${esc(pt.k)} ${pt.v}</span>`).join('') || '<span>none yet</span>';
 }
+
+function renderPaths(s) {
+  $('path-cards').innerHTML = ['0', '1'].map(pid => {
+    const st = s.path_states[pid], a = s.admissible[pid];
+    const color = pid === '0' ? C.p0 : C.p1;
+    const avail = st ? (st.available ? '<span class="pill ok">available</span>' : '<span class="pill bad">down</span>') : '<span class="pill idle">no data</span>';
+    return `<div class="card"><h3><span style="color:${color}">Path ${pid} &middot; ${pid === '0' ? 'h1-eth0 → sA → h2' : 'h1-eth1 → sB → h2'}</span>${avail}</h3>
+      <div class="cap">${pid === '0' ? '10.0.1.1 → 10.0.1.2' : '10.0.2.1 → 10.0.2.2'}</div>
+      <div class="stats">
+        <div class="stat"><div class="k">RTT</div><div class="v">${fmt(st && st.rtt, 1)} ms</div></div>
+        <div class="stat"><div class="k">jitter</div><div class="v">${fmt(st && st.jitter, 1)} ms</div></div>
+        <div class="stat"><div class="k">loss</div><div class="v">${fmt(st && st.loss, 2)} %</div></div>
+        <div class="stat"><div class="k">bandwidth</div><div class="v">${fmt(st && st.bandwidth, 1)} Mb/s</div></div>
+        <div class="stat"><div class="k">L2 confidence</div><div class="v">${fmt(st && st.confidence, 2)}</div></div>
+        <div class="stat"><div class="k">L4 cost</div><div class="v">${a && a.cost != null ? a.cost.toFixed(3) : 'excluded'}</div></div>
+      </div>
+      <div class="cap" style="margin:12px 0 0 0">L4: ${a ? 'admissible, decision <b>' + esc(a.decision) + '</b>, links ' + esc((a.links || []).join(' · ') || '--') : 'not admissible'}</div></div>`;
+  }).join('');
+  const ph = s.path_history;
+  lineChart('rtt-chart', ph, {vFmt: v => Number(v).toFixed(1) + ' ms', empty: 'Waiting for L2 PATH_STATE...',
+    series: [{key: 'rtt0', color: C.p0, label: 'Path 0', area: true}, {key: 'rtt1', color: C.p1, label: 'Path 1', area: true}]});
+  lineChart('loss-chart', ph, {vFmt: v => Number(v).toFixed(2) + ' %', empty: 'Waiting for L2 PATH_STATE...',
+    series: [{key: 'loss0', color: C.p0, label: 'Path 0', area: true}, {key: 'loss1', color: C.p1, label: 'Path 1', area: true}]});
+}
+
+function renderEvents(s) {
+  const evs = s.events || [];
+  const filters = ['all', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1'];
+  $('ev-chips').innerHTML = filters.map(f => {
+    const n = f === 'all' ? evs.length : evs.filter(e => e.sender === f).length;
+    return `<button class="chip ${evFilter === f ? 'on' : ''}" data-f="${f}">${f === 'all' ? 'All' : f} · ${n}</button>`;
+  }).join('');
+  $('all-events').innerHTML = eventRows(evFilter === 'all' ? evs : evs.filter(e => e.sender === evFilter));
+}
+
+const RENDER = {overview: renderOverview, security: renderSecurity, routing: renderRouting, paths: renderPaths, events: renderEvents};
+
+function render() {
+  if (!S) return;
+  renderSide(S);
+  renderKpis(S);
+  RENDER[tab](S);
+}
+
+function setTab(t) {
+  if (!RENDER[t]) t = 'overview';
+  tab = t;
+  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.tab === t));
+  document.querySelectorAll('.tab').forEach(el => el.classList.toggle('active', el.id === 'tab-' + t));
+  $('page-title').textContent = TITLES[t][0];
+  $('page-sub').textContent = TITLES[t][1];
+  if (location.hash !== '#' + t) history.replaceState(null, '', '#' + t);
+  render();
+}
+
+document.addEventListener('click', ev => {
+  const a = ev.target.closest('[data-tab],[data-goto]');
+  if (a) { setTab(a.dataset.tab || a.dataset.goto); return; }
+  const chip = ev.target.closest('.chip');
+  if (chip) { evFilter = chip.dataset.f; render(); }
+});
 
 async function poll() {
   try {
     const r = await fetch('/api/state');
-    const s = await r.json();
-    document.getElementById('msg-count').textContent = s.msg_count;
-    renderAgents(s.agents || {});
-
-    const l1 = s.l1 || {};
-    const modeEl = document.getElementById('l1-mode');
-    const l1Agent = (s.agents || {})['L1'];
-    if (l1.mode && MODE_TEXT[l1.mode]) {
-      const [cls, txt] = MODE_TEXT[l1.mode];
-      const stale = l1Agent && l1Agent.age_ms > 3000;
-      modeEl.className = 'pill ' + (stale ? 'bad' : cls);
-      modeEl.textContent = txt + (stale ? ' · SILENT ' + (l1Agent.age_ms / 1000).toFixed(0) + ' s' : '');
-    } else {
-      modeEl.className = 'pill idle';
-      modeEl.textContent = 'L1: waiting for RISK (model loading?)';
-    }
-
-    const v = s.last_verdict;
-    const p = s.last_proposal;
-    const split = (v && v.split) || (p && p.split) || {'0': 50, '1': 50};
-    const s0 = split['0'] ?? 50, s1 = split['1'] ?? 50;
-
-    document.getElementById('kpi-split').textContent = `${s0}% / ${s1}%`;
-    const st = v ? v.status : 'waiting';
-    const cls = st === 'approved' ? 'ok' : (st === 'corrected' ? 'warn' : (v ? 'bad' : 'idle'));
-    document.getElementById('kpi-status').innerHTML = `<span class="pill ${cls}">${st}</span>` +
-      (v && v.violated_rules && v.violated_rules.length ? ` <span class="muted" style="font-size:12px">(${v.violated_rules.join(', ')})</span>` : '');
-
-    const rk0 = s.risks['0'], rk1 = s.risks['1'];
-    const cand = [[0, rk0], [1, rk1]].filter(([, rk]) => rk && rk.risk != null);
-    if (cand.length) {
-      const [pid, rk] = cand.reduce((a, b) => (b[1].risk > a[1].risk ? b : a));
-      document.getElementById('kpi-risk').innerHTML =
-        `${rk.risk.toFixed(2)} <span class="pill ${SEV_CLASS[rk.severity] || 'idle'}" style="font-size:11px">P${pid} ${rk.severity || ''}</span>`;
-    } else {
-      document.getElementById('kpi-risk').textContent = '--';
-    }
-
-    const ex = s.last_exec;
-    document.getElementById('kpi-rules').textContent = ex ? `${ex.installed_rules.join(', ') || 'none'} (ok=${ex.success})` : '--';
-
-    const ps0 = s.path_states['0'], ps1 = s.path_states['1'];
-    const adm0 = s.admissible['0'], adm1 = s.admissible['1'];
-    const c0 = colorFor(ps0, rk0, adm0), c1 = colorFor(ps1, rk1, adm1);
-    ['p0-l1', 'p0-l2'].forEach(id => { const el = document.getElementById(id); el.setAttribute('stroke', c0); el.setAttribute('stroke-width', Math.max(2, s0 / 10)); el.setAttribute('stroke-dasharray', adm0 ? '' : '8,6'); });
-    ['p1-l1', 'p1-l2'].forEach(id => { const el = document.getElementById(id); el.setAttribute('stroke', c1); el.setAttribute('stroke-width', Math.max(2, s1 / 10)); el.setAttribute('stroke-dasharray', adm1 ? '' : '8,6'); });
-    [[0, rk0], [1, rk1]].forEach(([pid, rk]) => {
-      const fam = rk && rk.attack_family;
-      const alert = rk && ((fam && fam !== 'benign') || rk.severity === 'high');
-      document.getElementById(`p${pid}-alert`).textContent = alert ? '⚠ ' + (fam && fam !== 'benign' ? fam : 'risk high') : '';
-    });
-
-    const acts = (p && p.actions) || {};
-    document.getElementById('p0-label').textContent = fmtPath(0, ps0, rk0, adm0, acts['0']);
-    document.getElementById('p1-label').textContent = fmtPath(1, ps1, rk1, adm1, acts['1']);
-    document.getElementById('bar-0').style.width = s0 + '%'; document.getElementById('bar-0').textContent = `Path 0: ${s0}%`;
-    document.getElementById('bar-1').style.width = s1 + '%'; document.getElementById('bar-1').textContent = `Path 1: ${s1}%`;
-    document.getElementById('proposal-note').textContent = p ? `Proposed by L3: ${p.split['0']}/${p.split['1']}` : 'Proposed: --';
-
-    if (ex && ex.installed_rules) {
-      const sa = ex.installed_rules.find(x => x.startsWith('sA-')) || 'no L6 rule';
-      const sb = ex.installed_rules.find(x => x.startsWith('sB-')) || 'no L6 rule';
-      document.getElementById('sa-cookie').textContent = sa;
-      document.getElementById('sb-cookie').textContent = sb;
-    }
-
-    const conf = l1.confusion || {};
-    renderL1Path(0, rk0, conf['0']);
-    renderL1Path(1, rk1, conf['1']);
-    document.getElementById('l1-events').textContent = `EVENT risk_high sent: ${l1.risk_high_events || 0}`;
-    const note = {
-      replay: 'Replay: benign test flows of merged.csv on both paths; UDP flood on the attacked path from 15 s to 30 s and a 1 s burst at 45 s (false-positive test), every 60 s.',
-      dataset: 'Dataset replay: flows recorded in the Mininet lab (build_dataset.py) are scored by the trained model in their real time order. The truth comes from the run manifest.',
-      lab: 'Live capture: L1 scores the flows seen on the switch port facing h2 of each path (no ground truth).',
-      fake: 'Scripted L1: fixed RISK values (low, then high on path 1, then low). Start run_demo with --l1 replay|dataset|lab to use the trained model.',
-    }[l1.mode] || '';
-    document.getElementById('l1-note').textContent = note;
-    drawRiskChart(l1.history);
-
-    const logEl = document.getElementById('events-log');
-    if (s.events && s.events.length) {
-      logEl.innerHTML = s.events.map(e => `<div class="log-row"><span class="muted">${e.time}</span> <b>${e.kind}</b>${e.sender ? ' <span class="muted">' + esc(e.sender) + '</span>' : ''} ${esc(e.summary)}</div>`).join('');
-    }
-    drawChart(s.history);
+    S = await r.json();
+    render();
   } catch (err) {}
 }
-setInterval(poll, 350);
+window.addEventListener('hashchange', () => setTab(location.hash.slice(1)));
+setTab((location.hash || '#overview').slice(1));
+setInterval(poll, 500);
 poll();
 </script>
 </body>

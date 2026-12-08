@@ -91,7 +91,12 @@ docker run --rm -it --privileged -p 8081:8080 \
 ```
 Then open **`http://localhost:8081`** in your browser to see the live topology graph (`h1`, `sA`, `sB`, `h2`), RTT/loss/risk/cost, traffic split bars, OpenFlow cookies, the **L1 panel** and the timelines.
 
-Dashboard, L1 part: which L1 is running, liveness of every agent (L1–L6, R1), per path the full
+The dashboard has five tabs (sidebar; the URL keeps the tab, e.g. `#security`): **Overview**
+(topology, traffic share, risk rings, recent events), **L1 Security**, **Routing** (L3 proposal,
+L5 verdict, L6 rules, split timeline, verdict counts), **Paths** (L2 metrics, L4 cost, RTT and loss
+curves) and **Events** (filter by agent). Hover a curve to read its values.
+
+L1 Security tab: which L1 is running, liveness of every agent (L1–L6, R1), per path the full
 `RISK` payload (risk with the hysteresis thresholds 0.30/0.60/0.80, level, decision sent to L3/L4,
 `p_attack`, attack family, flows scored, confidence), the number of `EVENT risk_high`, a risk timeline
 and, for `replay`/`dataset`, L1's alarms compared with the ground truth (TP/FP/FN/TN, precision,

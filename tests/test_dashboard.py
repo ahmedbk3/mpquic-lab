@@ -95,6 +95,23 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(snap["agents"]["L1"]["count"], 5)
         self.assertEqual(snap["agents"]["L1"]["age_ms"], 1000)
 
+    def test_path_history_and_verdict_counts(self):
+        store = StateStore()
+        for k, ts in enumerate((T0, T0 + 500)):
+            for pid, rtt in ((0, 10.0 + k), (1, 16.0 + k)):
+                store.ingest({"msg_type": "PATH_STATE", "sender": "L2", "timestamp": ts,
+                              "payload": {"path_id": pid, "rtt": rtt, "loss": 0.1, "bandwidth": 95,
+                                          "jitter": 0.4, "confidence": 0.9, "available": True}},
+                             now_ms=ts)
+        for status in ("approved", "approved", "corrected"):
+            store.ingest({"msg_type": "VERDICT", "sender": "L5", "timestamp": T0,
+                          "payload": {"status": status, "split": {"0": 80, "1": 20},
+                                      "violated_rules": []}}, now_ms=T0)
+        snap = store.snapshot()
+        self.assertEqual(len(snap["path_history"]), 2)               # one row per L2 tick
+        self.assertEqual(snap["path_history"][1]["rtt1"], 17.0)
+        self.assertEqual(snap["verdict_counts"], {"approved": 2, "corrected": 1})
+
     def test_fake_l1_is_recognised(self):
         store = StateStore()
         store.ingest({"msg_type": "RISK", "sender": "L1", "timestamp": T0,
@@ -121,6 +138,8 @@ class TestDashboard(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertIn("MPQUIC Risk-Aware Multi-Agent SDN Routing", html)
                 self.assertIn("L1 Security Agent", html)
+                for tab in ("overview", "security", "routing", "paths", "events"):
+                    self.assertIn('id="tab-%s"' % tab, html)
             with urllib.request.urlopen("http://127.0.0.1:%d/api/state" % port, timeout=2) as resp:
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode("utf-8"))
