@@ -362,6 +362,21 @@ def apply_port_status(
     )
 
 
+def expire_params(state: L4State, settings: Settings, now_ms: int) -> RecomputeResult:
+    """A PARAMS_UPDATE that is not renewed expires: back to the default weights
+    and version, and the costs are computed again (report 5.4)."""
+    if state.params_expiry_ms is None or now_ms <= state.params_expiry_ms:
+        return RecomputeResult(False, False, None, state)
+    log.info("L4 params_version=%d expired: back to default values", state.params_version)
+    restored = replace(
+        state,
+        params_version=settings.initial_params_version,
+        params_expiry_ms=None,
+        cost_weights=dict(settings.cost_weights),
+    )
+    return recompute(restored, settings, now_ms, trigger="params_expired")
+
+
 def process_message(
     state: L4State,
     message: dict,

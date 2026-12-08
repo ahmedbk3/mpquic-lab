@@ -24,6 +24,7 @@ from agents.l5.rules import (
     apply_risk,
     verify,
 )
+from common.renewal import renewal_due
 
 log = logging.getLogger("L5")
 
@@ -44,6 +45,7 @@ class L5Agent:
         self.path_ids = list(path_ids or config.PATH_IDS)
         self.builder = MessageBuilder(self.settings)
         self.state = L5State.from_settings(self.settings, self.path_ids)
+        self.last_disagreement_ms = None
 
     def handle_path_state(self, message: dict) -> None:
         self.state = apply_path_state(self.state, message)
@@ -82,7 +84,15 @@ class L5Agent:
             )
             outgoing.append(verdict_msg)
 
-            if result.emit_disagreement:
+            # renewal (report 5.4): L5 still refuses and R1's parameters are expiring
+            renewal = (not result.emit_disagreement and result.status != "approved"
+                       and self.state.disagreement_emitted
+                       # only for the rules R1 can act on
+                       and {"security", "capacity"} & set(result.violated_rules)
+                       and renewal_due(self.state.params_expiry_ms,
+                                       self.last_disagreement_ms, now))
+            if result.emit_disagreement or renewal:
+                self.last_disagreement_ms = now
                 context = {
                     "consecutive_refusals": self.state.consecutive_refusals,
                     "last_verdict_status": result.status,
@@ -90,6 +100,8 @@ class L5Agent:
                     "proposed_split": message.get("payload", {}).get("split"),
                     "verdict_split": {str(k): v for k, v in sorted(result.split.items())},
                 }
+                if renewal:
+                    context["renewal"] = True
                 event_msg = self.builder.event(
                     event_name="agent_disagreement",
                     severity=self.settings.severity_agent_disagreement,

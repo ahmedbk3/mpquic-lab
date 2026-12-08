@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, Optional
 
 from common import bus
+from common.cost import DEFAULT_WEIGHTS
 
 
 AGENTS = ["L1", "L2", "L3", "L4", "L5", "L6", "R1"]
@@ -52,6 +53,11 @@ class StateStore:
         self.last_proposal: Optional[dict] = None
         self.last_verdict: Optional[dict] = None
         self.last_exec: Optional[dict] = None
+        # R1 (distant coordination) and its relay
+        self.last_params: Optional[dict] = None
+        self.relay_state: Optional[str] = None
+        self.relay_exchanges = 0
+        self.params_updates = 0
         self.events: Deque[dict] = deque(maxlen=max_events)
         self.history: Deque[dict] = deque(maxlen=max_history)
         # L1 (security agent)
@@ -65,6 +71,7 @@ class StateStore:
         # L2 path metrics over time (one row per PATH_STATE tick) and L5 verdict counts
         self.path_history: Deque[dict] = deque(maxlen=max_path_history)
         self.verdict_counts: Dict[str, int] = {}
+        self.params_history: Deque[dict] = deque(maxlen=max_history)
 
     def _event(self, kind: str, sender: Optional[str], summary: str) -> None:
         self.events.appendleft({"time": time.strftime("%H:%M:%S"), "kind": kind,
@@ -128,6 +135,18 @@ class StateStore:
         payload = message.get("payload", {})
 
         with self._lock:
+            if kind == "R1_EXCHANGE":       # journal record of the relay (not a schema message)
+                self.relay_exchanges += 1
+                relay = self.agents.setdefault("RELAIS", {"count": 0})
+                relay["count"] += 1
+                relay["last_ms"] = now
+                relay["last_type"] = "R1_EXCHANGE"
+                if message.get("state") != self.relay_state:
+                    self.relay_state = message.get("state")
+                    why = (message.get("data") or {}).get("why") if isinstance(message.get("data"), dict) else None
+                    self._event("RELAY", "RELAIS", "state %s%s" % (
+                        self.relay_state, " (%s)" % why if why else ""))
+                return
             self.msg_count += 1
             sender = message.get("sender")
             if sender:
@@ -210,6 +229,34 @@ class StateStore:
                 if payload.get("success") is False or changed:
                     self._event("EXEC_REPORT", message.get("sender"), "success=%s rules=%s" % (
                         payload.get("success"), payload.get("installed_rules", [])))
+            elif kind == "PARAMS_UPDATE":
+                version = payload.get("params_version")
+                ttl = message.get("ttl_ms")
+                previous = (self.last_params or {}).get("params_version")
+                weights = payload.get("weights")
+                self.last_params = {
+                    "params_version": version,
+                    "weights": weights,
+                    "seuils": payload.get("seuils"),
+                    "lambda": payload.get("lambda"),
+                    "expiry_ms": None if ttl is None else message.get("timestamp", now) + ttl,
+                    "default": (weights or {}) == DEFAULT_WEIGHTS,
+                    "timestamp": message.get("timestamp"),
+                    "msg_id": message.get("msg_id"),
+                    "in_reply_to": message.get("in_reply_to"),
+                }
+                self.params_updates += 1
+                w = weights or {}
+                self.params_history.append({
+                    "t_s": round((now - self.started_ms) / 1000.0, 1), "version": version,
+                    "w_delay": w.get("delay"), "w_loss": w.get("loss"),
+                    "w_bandwidth": w.get("bandwidth"), "w_risk": w.get("risk"),
+                    "lam": payload.get("lambda")})
+                if version != previous:      # renewals are not repeated in the log
+                    self._event("PARAMS_UPDATE", message.get("sender"),
+                                "%s params v%s, risk weight=%s, lambda=%s" % (
+                                    "default" if self.last_params["default"] else "adjusted",
+                                    version, (weights or {}).get("risk"), payload.get("lambda")))
             elif kind == "EVENT":
                 event = payload.get("event")
                 summary = "%s (path=%s, severity=%s)" % (
@@ -224,11 +271,30 @@ class StateStore:
                         summary += " family=%s" % family
                 self._event("EVENT", message.get("sender"), summary)
 
+    def _params_view(self, now_ms: int) -> Optional[dict]:
+        """Last parameters of R1, with their mode at this instant."""
+        if self.last_params is None:
+            return None
+        expiry = self.last_params["expiry_ms"]
+        if expiry is not None and now_ms > expiry:
+            mode = "expired"         # not renewed: the agents use their default values
+        elif self.last_params.get("default"):
+            mode = "default"
+        else:
+            mode = "adjusted"
+        return dict(self.last_params, mode=mode)
+
     def snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         with self._lock:
             return {
                 "now_ms": now,
+                "params": self._params_view(now),
+                "relay_state": self.relay_state,
+                "params_updates": self.params_updates,
+                "params_history": list(self.params_history),
+                "default_weights": dict(DEFAULT_WEIGHTS),
+                "relay_exchanges": self.relay_exchanges,
                 "msg_count": self.msg_count,
                 "agents": {name: dict(self.agents[name], age_ms=now - self.agents[name]["last_ms"])
                            for name in self.agents},
@@ -322,16 +388,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .head h2 { margin: 0; font-size: 24px; }
   .head .muted { font-size: 13px; }
   .muted { color: var(--muted); }
-  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-bottom: 20px; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 20px; }
   .kpi { border-radius: var(--radius); padding: 18px 20px; position: relative; overflow: hidden; min-height: 96px; box-shadow: var(--shadow); }
   .kpi .lbl { font-size: 13px; opacity: 0.9; position: relative; }
-  .kpi .val { font-size: 25px; font-weight: 800; margin-top: 8px; position: relative; }
-  .kpi .val small { font-size: 12px; font-weight: 600; opacity: 0.85; margin-left: 6px; }
+  .kpi .val { font-size: 22px; font-weight: 800; margin-top: 8px; position: relative; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .val small { display: block; font-size: 12px; font-weight: 600; opacity: 0.85; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .kpi svg.wave { position: absolute; right: -10px; top: 0; width: 70%; height: 100%; opacity: 0.25; }
   .kpi.gold { background: var(--gold); color: #fff; }
   .kpi.teal { background: var(--teal); color: #fff; }
   .kpi.cream { background: var(--card); color: var(--ink); }
   .kpi.cream svg.wave path { stroke: var(--gold); }
+  .kpi.sage { background: var(--sage); color: var(--ink); }
+  .kpi.sage svg.wave path { stroke: #fff; }
+  .wbar { display: grid; grid-template-columns: 90px 1fr 54px; align-items: center; gap: 10px; margin: 10px 0; font-size: 13px; }
+  .wbar .track { position: relative; height: 14px; border-radius: 7px; background: var(--line); overflow: hidden; }
+  .wbar .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 7px; transition: width .3s; }
+  .wbar .def { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--ink); opacity: .55; }
 
   .tab { display: none; }
   .tab.active { display: block; animation: fade 0.25s ease; }
@@ -408,6 +480,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <li><a data-tab="overview" class="active"><svg viewBox="0 0 24 24"><path d="M3 11 12 4l9 7v9H3z"/><path d="M9 20v-6h6v6"/></svg>Overview</a></li>
       <li><a data-tab="security"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>L1 Security<span class="badge" id="nav-risk-badge" style="display:none">!</span></a></li>
       <li><a data-tab="routing"><svg viewBox="0 0 24 24"><path d="M4 6h10a4 4 0 0 1 0 8H8a4 4 0 0 0 0 8h12"/><circle cx="4" cy="6" r="1.5"/><circle cx="20" cy="22" r="1.5"/></svg>Routing</a></li>
+      <li><a data-tab="r1"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/></svg>R1 Coordination<span class="badge" id="nav-r1-badge" style="display:none">!</span></a></li>
       <li><a data-tab="paths"><svg viewBox="0 0 24 24"><path d="M3 17c4 0 4-10 9-10s5 10 9 10"/><path d="M3 7h3M18 7h3"/></svg>Paths</a></li>
       <li><a data-tab="events"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>Events<span class="badge" id="nav-ev-badge">0</span></a></li>
     </ul>
@@ -431,7 +504,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="kpi teal"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 65 C35 35 75 85 115 50 S175 30 200 45" stroke="#fff" fill="none" stroke-width="1.5"/><path d="M0 85 C45 60 85 100 125 70 S180 50 200 65" stroke="#fff" fill="none" stroke-width="1.5"/></svg>
         <div class="lbl">Highest path risk (L1)</div><div class="val" id="kpi-risk">--</div></div>
       <div class="kpi cream"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 70 C40 40 70 90 110 55 S170 30 200 50" fill="none" stroke-width="1.5"/></svg>
-        <div class="lbl muted">OpenFlow rules (L6)</div><div class="val" id="kpi-rules" style="font-size:16px">--</div></div>
+        <div class="lbl muted">OpenFlow rules (L6)</div><div class="val" id="kpi-rules" style="font-size:14px">--</div></div>
+      <div class="kpi sage"><svg class="wave" viewBox="0 0 200 100" preserveAspectRatio="none"><path d="M0 60 C30 30 80 80 120 45 S180 25 200 40" fill="none" stroke-width="1.5"/></svg>
+        <div class="lbl">R1 parameters</div><div class="val" id="kpi-params" style="font-size:16px">defaults</div></div>
     </div>
 
     <!-- ================= OVERVIEW ================= -->
@@ -511,6 +586,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- ================= R1 ================= -->
+    <section class="tab" id="tab-r1">
+      <div class="row r-1-2">
+        <div class="card" id="card-params"></div>
+        <div class="card">
+          <h3>Cost weights in force <span class="muted" style="font-size:12px;font-weight:500">bar = current &bull; line = default</span></h3>
+          <div class="cap">Used by L3 and L4 to rank the paths (common/cost.py); R1 changes them for a limited time</div>
+          <div id="weights"></div>
+        </div>
+      </div>
+      <div class="row r-2-1">
+        <div class="card">
+          <h3>Recalibrations over time</h3>
+          <div class="cap">One point per PARAMS_UPDATE of R1 (renewals included)</div>
+          <svg id="params-chart" class="chart" data-h="230" style="height:230px"></svg>
+          <div class="legend"><span><i style="background:#d95550"></i>risk weight</span><span><i style="background:#3f5a55"></i>delay</span><span><i style="background:#6ec6ca"></i>loss</span><span><i style="background:#d4a72c"></i>bandwidth</span><span><i style="background:#cca8d8"></i>lambda</span></div>
+        </div>
+        <div class="card cream" id="card-relay"></div>
+      </div>
+      <div class="row">
+        <div class="card">
+          <h3>Exchanges with R1</h3>
+          <div class="cap">Events R1 reacts to, its PARAMS_UPDATE and the relay state changes (newest first)</div>
+          <table class="table" id="r1-events"></table>
+        </div>
+      </div>
+    </section>
+
     <!-- ================= PATHS ================= -->
     <section class="tab" id="tab-paths">
       <div class="row r-1-1" id="path-cards"></div>
@@ -541,7 +644,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 const C = {p0: '#3f5a55', p1: '#d4a72c', keep: '#6fbf9e', degrade: '#f2b36b', standby: '#ee8a63', abandon: '#d95550',
            grid: '#eef2f1', muted: '#8b9c98', ink: '#2f4a45', aqua: '#6ec6ca', sage: '#9cc5bc', pink: '#ebb3b3', peach: '#f7c59f'};
-const AGENT_COLOR = {L1: '#d95550', L2: '#6ec6ca', L3: '#3f5a55', L4: '#9cc5bc', L5: '#d4a72c', L6: '#cca8d8', R1: '#ee8a63'};
+const AGENT_COLOR = {L1: '#d95550', L2: '#6ec6ca', L3: '#3f5a55', L4: '#9cc5bc', L5: '#d4a72c', L6: '#cca8d8', R1: '#ee8a63', RELAIS: '#8474a1'};
+const R1_EVENTS = /risk_high|risk_cleared|path_degraded|path_down|agent_disagreement|no_path|topology_change|agent_silent/;
 const SEV_CLASS = {low: 'low', medium: 'medium', high: 'high'};
 const MODE = {
   replay: ['real', 'Real model', 'Replay of the merged.csv test flows'],
@@ -560,6 +664,7 @@ const TITLES = {
   overview: ['Overview', 'Live view of the ZeroMQ bus'],
   security: ['L1 Security Agent', 'Risk of each path estimated from its flows by the trained model'],
   routing: ['Routing decisions', 'L3 proposes a split, L5 verifies it, L6 installs the OpenFlow rules'],
+  r1: ['R1 Coordination', 'Distant supervisor: recalibrates the parameters for a limited time, outside the decision loop'],
   paths: ['Paths', 'L2 measurements and L4 admissible paths'],
   events: ['Events', 'Everything that happened on the bus'],
 };
@@ -593,7 +698,12 @@ function lineChart(id, rows, cfg) {
   chartCache[id] = [rows, cfg];
   const svg = $(id);
   // draw at the real size of the card, so text keeps its size whatever the width
-  const W = Math.max(320, Math.round(svg.clientWidth || svg.parentNode.clientWidth || 600));
+  const measured = Math.round(svg.getBoundingClientRect().width || svg.parentNode.clientWidth || 0);
+  if (measured < 50) {            // tab just shown, no layout yet: draw on the next frame
+    requestAnimationFrame(() => { if (chartCache[id]) lineChart(id, ...chartCache[id]); });
+    return;
+  }
+  const W = Math.max(320, measured);
   const H = parseInt(svg.dataset.h || '240', 10);
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   const L = 46, R = 16, T = 18, B = 28;
@@ -635,7 +745,7 @@ function lineChart(id, rows, cfg) {
   const nx = Math.max(2, Math.min(8, Math.floor(W / 120)));
   for (let t = 0; t <= nx; t++) {
     const i = Math.round((t / nx) * (n - 1));
-    if (rows[i] && rows[i].t_s != null) out += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" fill="${C.muted}" font-size="12">${rows[i].t_s.toFixed(0)} s</text>`;
+    if (rows[i] && rows[i].t_s != null) out += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" fill="${C.muted}" font-size="12">${(Math.abs(rows[i].t_s) < 0.5 ? 0 : rows[i].t_s).toFixed(0)} s</text>`;
   }
   // thresholds
   (cfg.thresholds || []).forEach(th => {
@@ -647,7 +757,7 @@ function lineChart(id, rows, cfg) {
     const pts = [];
     rows.forEach((r, i) => { if (r[s.key] != null) pts.push([x(i), y(r[s.key])]); });
     if (pts.length < 2) return;
-    const line = smooth(pts, T, H - B);
+    const line = cfg.straight ? 'M' + pts.map(q => q[0].toFixed(1) + ',' + q[1].toFixed(1)).join(' L') : smooth(pts, T, H - B);
     if (s.area) out += `<path d="${line} L${pts[pts.length - 1][0]},${H - B} L${pts[0][0]},${H - B} Z" fill="url(#${id}-g${k})"/>`;
     out += `<path d="${line}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.6}" ${s.dash ? 'stroke-dasharray="' + s.dash + '"' : ''} stroke-linecap="round"/>`;
   });
@@ -716,13 +826,18 @@ function ring(value, color, label, size) {
 
 /* ---------- shared pieces ---------- */
 function renderSide(s) {
-  const names = ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1'];
+  const names = ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1', 'RELAIS'];
   $('agents').innerHTML = names.map(n => {
     const a = (s.agents || {})[n];
-    let cls = '', tip = 'no message yet';
-    if (a) { cls = a.age_ms < 3000 ? 'live' : 'stale'; tip = `${a.count} msgs, last ${a.last_type} ${(a.age_ms / 1000).toFixed(1)} s ago`; }
-    return `<div class="agent ${cls}" title="${esc(tip)}">${n}</div>`;
+    let cls = '', tip = n === 'RELAIS' ? 'relay of R1: no exchange yet' : 'no message yet';
+    // R1 speaks only when something happens: it is not "stale" when quiet
+    const quietOk = n === 'R1' || n === 'RELAIS';
+    if (a) { cls = (a.age_ms < 3000 || quietOk) ? 'live' : 'stale'; tip = `${n}: ${a.count} msgs, last ${a.last_type} ${(a.age_ms / 1000).toFixed(1)} s ago`; }
+    if (n === 'RELAIS' && s.relay_state && s.relay_state !== 'NOMINAL') cls = 'stale';
+    return `<div class="agent ${cls}" title="${esc(tip)}">${n === 'RELAIS' ? 'RL' : n}</div>`;
   }).join('');
+  const pm = s.params;
+  $('nav-r1-badge').style.display = (s.relay_state && s.relay_state !== 'NOMINAL') || (pm && pm.mode === 'adjusted') ? 'grid' : 'none';
   const l1 = s.l1 || {}, a1 = (s.agents || {}).L1;
   const m = MODE[l1.mode];
   if (m) {
@@ -756,16 +871,23 @@ function renderKpis(s) {
     const [pid, rk] = cand.reduce((a, b) => (b[1].risk > a[1].risk ? b : a));
     $('kpi-risk').innerHTML = `${rk.risk.toFixed(2)}<small>Path ${pid} &middot; ${esc(rk.severity || '')}</small>`;
   } else $('kpi-risk').textContent = '--';
+  const pm = s.params, relay = s.relay_state;
+  if (!pm) $('kpi-params').innerHTML = `defaults${relay ? '<small>relay ' + esc(relay) + '</small>' : ''}`;
+  else $('kpi-params').innerHTML = `${pm.mode === 'expired' ? 'defaults' : esc(pm.mode)} v${esc(pm.params_version)}` +
+    `<small>${pm.mode === 'adjusted' && pm.weights ? 'risk w ' + pm.weights.risk : (pm.mode === 'expired' ? 'expired' : '')}${relay ? ' · ' + esc(relay) : ''}</small>`;
   const ex = s.last_exec;
-  $('kpi-rules').innerHTML = ex ? `${esc(ex.installed_rules.join(', ') || 'none')} <span class="pill ${ex.success ? 'ok' : 'bad'}">${ex.success ? 'ok' : 'failed'}</span>` : '--';
+  $('kpi-rules').innerHTML = ex ? `${esc(ex.installed_rules.join(' · ') || 'none')}<small>${ex.success ? 'installed' : 'FAILED'}</small>` : '--';
 }
 
 function eventRows(evs) {
   if (!evs.length) return '<tr><td class="empty" colspan="4">No event yet</td></tr>';
   return '<tr><th></th><th>Time</th><th>Type</th><th>Detail</th></tr>' + evs.map(e => {
     const who = e.sender || '?';
-    const cls = e.kind === 'VERDICT' ? 'warn' : (e.kind === 'EXEC_REPORT' ? 'idle' : (/risk_high|no_path|path_down/.test(e.summary) ? 'bad' : 'gold'));
-    return `<tr><td style="width:42px"><span class="badge-round" style="background:${AGENT_COLOR[who] || C.muted}">${esc(who)}</span></td>
+    const cls = e.kind === 'VERDICT' ? 'warn' : (e.kind === 'EXEC_REPORT' ? 'idle' :
+      (e.kind === 'RELAY' ? (/NOMINAL/.test(e.summary) ? 'ok' : 'bad') :
+      (e.kind === 'PARAMS_UPDATE' ? (/^adjusted/.test(e.summary) ? 'warn' : 'ok') :
+      (/risk_high|no_path|path_down|agent_silent/.test(e.summary) ? 'bad' : (/risk_cleared/.test(e.summary) ? 'ok' : 'gold')))));
+    return `<tr><td style="width:42px"><span class="badge-round" style="background:${AGENT_COLOR[who] || C.muted}">${esc(who === 'RELAIS' ? 'RL' : who)}</span></td>
       <td class="mono" style="width:80px">${esc(e.time)}</td><td style="width:120px"><span class="pill ${cls}">${esc(e.kind)}</span></td><td>${esc(e.summary)}</td></tr>`;
   }).join('');
 }
@@ -909,15 +1031,67 @@ function renderPaths(s) {
 
 function renderEvents(s) {
   const evs = s.events || [];
-  const filters = ['all', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1'];
+  const filters = ['all', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'R1', 'RELAIS'];
   $('ev-chips').innerHTML = filters.map(f => {
     const n = f === 'all' ? evs.length : evs.filter(e => e.sender === f).length;
-    return `<button class="chip ${evFilter === f ? 'on' : ''}" data-f="${f}">${f === 'all' ? 'All' : f} · ${n}</button>`;
+    return `<button class="chip ${evFilter === f ? 'on' : ''}" data-f="${f}">${f === 'all' ? 'All' : (f === 'RELAIS' ? 'Relay' : f)} · ${n}</button>`;
   }).join('');
   $('all-events').innerHTML = eventRows(evFilter === 'all' ? evs : evs.filter(e => e.sender === evFilter));
 }
 
-const RENDER = {overview: renderOverview, security: renderSecurity, routing: renderRouting, paths: renderPaths, events: renderEvents};
+function renderR1(s) {
+  const pm = s.params, now = s.now_ms || Date.now();
+  if (!pm) {
+    $('card-params').innerHTML = `<h3>Parameters <span class="pill ok">defaults</span></h3>
+      <div class="cap">No PARAMS_UPDATE from R1 yet: every agent uses its default values (version 1).</div>
+      <div class="note">R1 answers only when an agent reports something significant (risk_high, path_degraded, agent_disagreement...).
+      Start run_demo without --no-r1 to have it.</div>`;
+  } else {
+    const left = pm.expiry_ms == null ? null : (pm.expiry_ms - now) / 1000;
+    const modeCls = pm.mode === 'adjusted' ? 'warn' : 'ok';
+    const sl = pm.seuils || {};
+    $('card-params').innerHTML = `<h3>Parameters <span class="pill ${modeCls}">${esc(pm.mode)}</span></h3>
+      <div class="cap">${esc(pm.msg_id || '')}${pm.in_reply_to ? ' answers ' + esc(pm.in_reply_to) : ''}</div>
+      <div style="display:flex;align-items:center;gap:16px">
+        ${ring(left == null ? 1 : Math.max(0, left) / 2, pm.mode === 'expired' ? C.muted : (pm.mode === 'adjusted' ? C.degrade : C.keep), left == null ? 'no expiry' : (left > 0 ? left.toFixed(1) + ' s left' : 'expired'), 120)}
+        <div class="stats" style="grid-template-columns:1fr 1fr;flex:1;margin:0">
+          <div class="stat"><div class="k">version</div><div class="v">v${esc(pm.params_version)}</div></div>
+          <div class="stat"><div class="k">lambda</div><div class="v">${fmt(pm.lambda, 2)}</div></div>
+          <div class="stat"><div class="k">threshold high</div><div class="v">${fmt(sl.haut, 2)}</div></div>
+          <div class="stat"><div class="k">threshold low</div><div class="v">${fmt(sl.bas, 2)}</div></div>
+        </div></div>
+      <div class="note" style="margin-top:12px">Each PARAMS_UPDATE is valid for a limited time; the emitter renews its event while the condition lasts, otherwise the agents go back to their defaults. ${s.params_updates || 0} PARAMS_UPDATE received.</div>`;
+  }
+  const w = (pm && pm.mode !== 'expired' && pm.weights) || s.default_weights || {};
+  const d = s.default_weights || {};
+  const wc = {risk: '#d95550', delay: '#3f5a55', loss: '#6ec6ca', bandwidth: '#d4a72c'};
+  $('weights').innerHTML = ['risk', 'delay', 'loss', 'bandwidth'].map(k => {
+    const v = w[k], dv = d[k];
+    const diff = v != null && dv != null && Math.abs(v - dv) > 1e-6 ? ` <span class="pill ${v > dv ? 'warn' : 'idle'}" style="font-size:11px">${v > dv ? '+' : ''}${(v - dv).toFixed(2)}</span>` : '';
+    return `<div class="wbar"><b style="font-weight:700">${k}</b><div class="track"><div class="fill" style="width:${((v || 0) * 100).toFixed(1)}%;background:${wc[k]}"></div>
+      ${dv != null ? `<div class="def" style="left:${(dv * 100).toFixed(1)}%"></div>` : ''}</div><span>${fmt(v, 2)}${diff}</span></div>`;
+  }).join('');
+  lineChart('params-chart', s.params_history, {
+    yMax: 1, yFmt: v => v.toFixed(1), vFmt: v => Number(v).toFixed(2), empty: 'No PARAMS_UPDATE yet', straight: true,
+    series: [{key: 'w_risk', color: '#d95550', label: 'risk', width: 2.4}, {key: 'w_delay', color: '#3f5a55', label: 'delay', width: 2},
+             {key: 'w_loss', color: '#6ec6ca', label: 'loss', width: 2}, {key: 'w_bandwidth', color: '#d4a72c', label: 'bandwidth', width: 2},
+             {key: 'lam', color: '#cca8d8', label: 'lambda', width: 2, dash: '6,5'}],
+  });
+  const rs = s.relay_state, ra = (s.agents || {}).RELAIS, r1a = (s.agents || {}).R1;
+  const rcls = !rs ? 'idle' : (rs === 'NOMINAL' ? 'ok' : (rs === 'RECOVERY' ? 'warn' : 'bad'));
+  $('card-relay').innerHTML = `<h3>Relay <span class="pill ${rcls}">${esc(rs || 'no exchange yet')}</span></h3>
+    <div class="cap">Bus &harr; R1 link: filtering, aggregation, timeouts</div>
+    <div class="stats" style="grid-template-columns:1fr 1fr">
+      <div class="stat"><div class="k">exchanges</div><div class="v">${s.relay_exchanges || 0}</div></div>
+      <div class="stat"><div class="k">last R1 message</div><div class="v" style="font-size:14px">${r1a ? (r1a.age_ms / 1000).toFixed(1) + ' s ago' : '--'}</div></div>
+    </div>
+    <div class="note" style="margin-top:12px"><b>NOMINAL</b> R1 answers in time &bull; <b>DEGRADED</b> no answer after 2 tries, 3 slow answers or 3 missed heartbeats: L1&ndash;L6 continue alone with their defaults &bull; <b>RECOVERY</b> a probe is answered, R1 gets a summary, then back to NOMINAL.</div>`;
+  const evs = (s.events || []).filter(e => e.sender === 'R1' || e.sender === 'RELAIS' || e.kind === 'PARAMS_UPDATE' ||
+    (e.kind === 'EVENT' && R1_EVENTS.test(e.summary)));
+  $('r1-events').innerHTML = eventRows(evs.slice(0, 30));
+}
+
+const RENDER = {overview: renderOverview, security: renderSecurity, routing: renderRouting, r1: renderR1, paths: renderPaths, events: renderEvents};
 
 function render() {
   if (!S) return;
@@ -952,6 +1126,7 @@ async function poll() {
   } catch (err) {}
 }
 window.addEventListener('hashchange', () => setTab(location.hash.slice(1)));
+window.addEventListener('resize', () => render());
 setTab((location.hash || '#overview').slice(1));
 setInterval(poll, 500);
 poll();

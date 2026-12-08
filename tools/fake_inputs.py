@@ -3,7 +3,8 @@
 Modes:
   --mode l5 : default standalone L5 test (PATH_STATE + 60/40 + RISK + 90/10 -> 80/20)
   --mode l1 : scripted fake L1 for E2E (L2 sim + L4 + L3 + L5):
-              publishes RISK low -> high on path 1 (+ EVENT risk_high) -> low again
+              publishes RISK low -> high on path 1 (+ EVENT risk_high)
+              -> low again (+ EVENT risk_cleared)
 """
 import argparse
 import json
@@ -63,7 +64,7 @@ def _risk_msg(counter, path_id, risk, severity, now_ms, ttl_ms=1500):
     )
 
 
-def _risk_high_event(counter, path_id, risk, now_ms):
+def _risk_event(counter, path_id, risk, now_ms, name="risk_high", severity="high", renewal=False):
     return _envelope(
         "L1", counter, "EVENT", now_ms, None,
         {
@@ -73,12 +74,13 @@ def _risk_high_event(counter, path_id, risk, now_ms):
             "bandwidth": None,
             "risk": None,
             "confidence": None,
-            "severity": "high",
+            "severity": severity,
             "decision": None,
-            "event": "risk_high",
+            "event": name,
             "context": {
                 "path_state": None,
                 "risk": {"risk": risk, "confidence": 0.85},
+                "renewal": renewal,
             },
         },
     )
@@ -147,9 +149,12 @@ def run_l1_script(send, period_s, low_s, high_s, recover_s):
             send(_risk_msg(seq, 0, 0.05, "low", now, ttl_ms=ttl_ms))
             seq += 1
             send(_risk_msg(seq, 1, r1, sev1, now, ttl_ms=ttl_ms))
-            if name == "high" and idx == 0:
+            if name == "high" and idx % max(1, int(round(1.5 / period_s))) == 0:
+                seq += 1        # every 1.5 s while the attack lasts: renewal (report 5.4)
+                send(_risk_event(seq, 1, r1, now, renewal=idx > 0))
+            if name == "recover" and idx == 0:
                 seq += 1
-                send(_risk_high_event(seq, 1, r1, now))
+                send(_risk_event(seq, 1, r1, now, name="risk_cleared", severity="low"))
             time.sleep(period_s)
 
 

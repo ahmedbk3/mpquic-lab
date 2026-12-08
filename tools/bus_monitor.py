@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--sub", default=bus.SUBSCRIBE_ENDPOINT)
     parser.add_argument("--validate", action="store_true", help="check each message against schema.json")
     parser.add_argument("--log", default=None, help="append every message to this .jsonl file")
+    parser.add_argument("--quiet", action="store_true", help="only write the log, print nothing")
     args = parser.parse_args()
 
     validator = None
@@ -54,10 +55,12 @@ def main():
                 continue
             line = "%s %-10s %-10s %s" % (time.strftime("%H:%M:%S"), message.get("msg_type"),
                                           message.get("msg_id"), summary(message))
-            if validator is not None:
+            # R1_EXCHANGE is a journal record of the relay, not an agent message
+            if validator is not None and message.get("msg_type") != "R1_EXCHANGE":
                 errors = sorted(validator.iter_errors(message), key=lambda e: list(e.path))
                 line += "   [schema OK]" if not errors else "   [SCHEMA ERROR: %s]" % errors[0].message
-            print(line, flush=True)
+            if not args.quiet:
+                print(line, flush=True)
             if log_file:
                 # same idea as the report: message + reception time
                 log_file.write(json.dumps({"received_at_ms": int(time.time() * 1000),

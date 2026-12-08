@@ -122,6 +122,32 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(snap["l1"]["mode"], "fake")
         self.assertEqual(snap["l1"]["confusion"], {})          # no truth -> no stats
 
+    def test_r1_params_and_relay(self):
+        from common.cost import DEFAULT_WEIGHTS
+        store = StateStore()
+        attack = {"delay": 0.3, "loss": 0.2, "bandwidth": 0.15, "risk": 0.35}
+        for version, weights in ((2, attack), (2, attack), (3, dict(DEFAULT_WEIGHTS))):
+            store.ingest({"msg_type": "PARAMS_UPDATE", "sender": "R1", "msg_id": "R1-%06d" % version,
+                          "in_reply_to": "L1-000483", "timestamp": T0, "ttl_ms": 2000,
+                          "payload": {"params_version": version, "weights": weights, "lambda": 0.2,
+                                      "seuils": {"haut": 0.4, "bas": 0.25}}}, now_ms=T0)
+        for state in ("NOMINAL", "NOMINAL", "DEGRADED"):
+            store.ingest({"msg_type": "R1_EXCHANGE", "sender": "RELAIS", "timestamp": T0,
+                          "state": state, "data": {"why": "no answer after 2 tries"}}, now_ms=T0)
+        snap = store.snapshot(now_ms=T0 + 1000)
+        self.assertEqual(snap["params"]["mode"], "default")
+        self.assertEqual(snap["params"]["seuils"], {"haut": 0.4, "bas": 0.25})
+        self.assertEqual(snap["params_updates"], 3)
+        self.assertEqual(len(snap["params_history"]), 3)
+        self.assertEqual(snap["params_history"][0]["w_risk"], 0.35)
+        self.assertEqual(snap["relay_state"], "DEGRADED")
+        self.assertEqual(snap["relay_exchanges"], 3)
+        self.assertEqual(snap["msg_count"], 3)                   # relay records are not counted
+        kinds = [e["kind"] for e in snap["events"]]
+        self.assertEqual(kinds.count("PARAMS_UPDATE"), 2)        # the renewal is not repeated
+        self.assertEqual(kinds.count("RELAY"), 2)                # only state changes
+        self.assertEqual(store.snapshot(now_ms=T0 + 5000)["params"]["mode"], "expired")
+
     def test_http_endpoints_serve_html_and_json(self):
         port = free_port()
         stop = threading.Event()
@@ -138,7 +164,7 @@ class TestDashboard(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertIn("MPQUIC Risk-Aware Multi-Agent SDN Routing", html)
                 self.assertIn("L1 Security Agent", html)
-                for tab in ("overview", "security", "routing", "paths", "events"):
+                for tab in ("overview", "security", "routing", "r1", "paths", "events"):
                     self.assertIn('id="tab-%s"' % tab, html)
             with urllib.request.urlopen("http://127.0.0.1:%d/api/state" % port, timeout=2) as resp:
                 self.assertEqual(resp.status, 200)

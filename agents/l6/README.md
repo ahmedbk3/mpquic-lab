@@ -50,7 +50,7 @@ python3 -m agents.l6.l6_agent                       # on the ZeroMQ bus with OVS
 | L4 -> L6 | Input | `ADMISSIBLE_PATHS` | **Real** (`agents/l4`) |
 | L6 -> L5 | Output | `EXEC_REPORT` | **Real** (`agents/l5` records `last_exec_report` and warns if `success=false`) |
 | L6 -> Switches | Output | `OvsBackend` / `FakeBackend` | **Real** (`ovs-ofctl -O OpenFlow13` on `sA`/`sB` in Mininet) or **simulated** (`FakeBackend`) |
-| L6 -> R1 | Output | `EXEC_REPORT` | **Not implemented yet** (no R1 agent yet) |
+| L6 -> R1 | Output | `EXEC_REPORT` | Not used: R1 reads `EVENT` only |
 
 ## Assumptions & `[to calibrate]` / `[to confirm with the team]`
 
