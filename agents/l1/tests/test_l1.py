@@ -225,5 +225,67 @@ class TestAgent(unittest.TestCase):
         self.assertFalse(l2.risk_is_high(0, now))
 
 
+class TestDatasetReplaySource(unittest.TestCase):
+    """Replay of flows recorded in the Mininet lab (build_dataset.py flows.csv)."""
+
+    def setUp(self):
+        import tempfile
+        rows = []
+        # 10 s of recording: 1 flow per 0.1 s per path, path 1 attacked from 4 s to 6 s
+        for i in range(100):
+            t = 1_000.0 + i * 0.1
+            for pid in (0, 1):
+                attack = pid == 1 and 4.0 <= i * 0.1 < 6.0
+                row = {f: 1.0 for f in config.FEATURES}
+                row.update({"run_id": "r1", "path_id": pid, "timestamp": t, "Protocol": 17,
+                            "Label": "DoS-UDP" if attack else "BENIGN",
+                            "family": "dos" if attack else "benign", "is_attack": int(attack)})
+                rows.append(row)
+        self.tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
+        pd.DataFrame(rows).to_csv(self.tmp.name, index=False)
+        self.tmp.close()
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_windows_follow_recording_time_and_truth(self):
+        from agents.l1.sources import DatasetReplaySource
+        src = DatasetReplaySource(self.tmp.name)
+        w = src.read_all([0, 1], 1.0, 0.5)          # recording 0.5 s .. 1.0 s
+        self.assertEqual(len(w[0]), 5)
+        self.assertEqual(w[1].attrs["ground_truth"], "benign")
+        w = src.read_all([0, 1], 5.0, 0.5)          # 4.5 s .. 5.0 s: attack on path 1
+        self.assertEqual(w[1].attrs["ground_truth"], "dos")
+        self.assertEqual(w[0].attrs["ground_truth"], "benign")
+        self.assertEqual(int(w[1]["is_attack"].sum()), 5)
+
+    def test_speed_and_loop(self):
+        from agents.l1.sources import DatasetReplaySource
+        src = DatasetReplaySource(self.tmp.name, speed=2.0)
+        self.assertEqual(len(src.read_all([0], 1.0, 0.5)[0]), 10)   # 1 s of recording
+        total = sum(len(src.read_all([0], 0.5 * k, 0.5)[0]) for k in range(1, 23))
+        self.assertGreaterEqual(total, 100)                         # wrapped around
+
+    def test_agent_reports_source_and_ground_truth(self):
+        from agents.l1.sources import DatasetReplaySource
+        agent = L1Agent(DatasetReplaySource(self.tmp.name), FakeModel())
+        messages = agent.tick(T0_MS, 5.0)
+        risks = {m["payload"]["path_id"]: m["payload"] for m in messages if m["msg_type"] == "RISK"}
+        self.assertEqual(risks[0]["source"], "dataset")
+        self.assertEqual(risks[1]["ground_truth"], "dos")
+        self.assertEqual(risks[1]["p_attack"], 1.0)
+        for m in messages:
+            self.assertTrue(valid(m))
+
+    def test_rejects_a_file_without_features(self):
+        from agents.l1.sources import DatasetReplaySource
+        pd.DataFrame({"timestamp": [1.0], "path_id": [0]}).to_csv(self.tmp.name, index=False)
+        with self.assertRaises(ValueError):
+            DatasetReplaySource(self.tmp.name)
+
+
+T0_MS = 1_763_472_031_000
+
+
 if __name__ == "__main__":
     unittest.main()

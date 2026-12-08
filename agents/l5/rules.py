@@ -176,8 +176,8 @@ def apply_params_update(
             reason = "seuils.haut=%r must be > 0" % (haut,)
             log.warning("rejected PARAMS_UPDATE %s: %s", message.get("msg_id"), reason)
             return state, False, reason
-        if haut is not None and bas is not None and bas > haut:
-            reason = "seuils.bas=%s > seuils.haut=%s" % (bas, haut)
+        if haut is not None and bas is not None and bas >= haut:
+            reason = "seuils.bas=%s must be below seuils.haut=%s" % (bas, haut)
             log.warning("rejected PARAMS_UPDATE %s: %s", message.get("msg_id"), reason)
             return state, False, reason
         if haut is not None:
@@ -348,10 +348,22 @@ def verify(
     if not is_fresh(proposal, now):
         stale_reasons.append("stale_proposal")
     prop_pv = payload.get("params_version")
+    expired_version = None
+    if state.params_expiry_ms is not None and now > state.params_expiry_ms:
+        # R1 stopped renewing: back to the default values and version (report 5.4).
+        # A proposal computed with the expired version is still refused (report 4.5.3).
+        log.info("L5 params_version=%d expired: back to default values", state.params_version)
+        expired_version = state.params_version
+        state = replace(
+            state,
+            params_version=s.initial_params_version,
+            params_expiry_ms=None,
+            active_high_risk_threshold=None,
+        )
     if prop_pv != state.params_version:
-        stale_reasons.append("stale_params_version")
-    elif state.params_expiry_ms is not None and now > state.params_expiry_ms:
-        stale_reasons.append("expired_params_version")
+        stale_reasons.append(
+            "expired_params_version" if prop_pv == expired_version else "stale_params_version"
+        )
 
     if stale_reasons:
         return _finalize_verdict(

@@ -83,7 +83,11 @@ class Settings:
     severity_medium: float = 0.30
     severity_high: float = 0.60
 
-    # --- EVENT risk_high (sent once when a path reaches risk >= severity_high) ---
+    # --- EVENT risk_high / risk_cleared (report 5.3, thresholds of example 5.7) ---
+    # risk_high above event_high, risk_cleared below event_low (hysteresis).
+    # R1 can change both for a limited time (PARAMS_UPDATE, field "seuils").
+    event_high: float = 0.40
+    event_low: float = 0.25
     min_event_gap_s: float = 5.0
 
     @property

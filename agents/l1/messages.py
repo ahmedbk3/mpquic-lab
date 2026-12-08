@@ -1,7 +1,8 @@
 """Building and validating the messages L1 publishes (report 5.1, annex B).
 
 RISK   : one per path and per period (annex B example "L1-000482").
-EVENT  : "risk_high", once when a path's risk becomes high (annex B example "L1-000483").
+EVENT  : "risk_high", once when a path's risk becomes high (annex B example "L1-000483"),
+         "risk_cleared", once when that path is calm again (report 4.1.2, for R1).
 Every message is checked against common/schema.json BEFORE being sent.
 """
 import json
@@ -49,9 +50,20 @@ class MessageBuilder:
         payload.update(extra or {})
         return self._envelope("RISK", payload, now_ms, self.settings.ttl_ms)
 
-    def risk_high_event(self, path_id, risk_payload, path_state_payload, now_ms):
+    def risk_high_event(self, path_id, risk_payload, path_state_payload, now_ms,
+                        renewal=False):
         """EVENT risk_high for R1 (annex B). The context carries the latest PATH_STATE
         of the path (from L2, if known) and the current risk."""
+        return self._risk_event("risk_high", "high", path_id, risk_payload,
+                                path_state_payload, now_ms, renewal)
+
+    def risk_cleared_event(self, path_id, risk_payload, path_state_payload, now_ms):
+        """EVENT risk_cleared for R1: the attack on this path is over."""
+        return self._risk_event("risk_cleared", "low", path_id, risk_payload,
+                                path_state_payload, now_ms)
+
+    def _risk_event(self, name, severity, path_id, risk_payload, path_state_payload, now_ms,
+                    renewal=False):
         path_state = None
         if path_state_payload is not None:
             path_state = {k: path_state_payload.get(k) for k in ("rtt", "loss", "bandwidth")}
@@ -59,12 +71,14 @@ class MessageBuilder:
             "path_id": path_id,
             "rtt": None, "loss": None, "bandwidth": None,
             "risk": None, "confidence": None,
-            "severity": "high",
+            "severity": severity,
             "decision": None,
-            "event": "risk_high",
+            "event": name,
             "context": {
                 "path_state": path_state,
                 "risk": {"risk": risk_payload["risk"], "confidence": risk_payload["confidence"]},
             },
         }
+        if renewal:
+            payload["context"]["renewal"] = True
         return self._envelope("EVENT", payload, now_ms, None)   # ttl null, like annex B

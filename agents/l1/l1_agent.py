@@ -3,11 +3,15 @@
 Run (from the repository root, see agents/l1/README.md):
     python3 -m agents.l1.l1_agent --source replay --data /data/merged.csv --no-bus
     python3 -m agents.l1.l1_agent --source replay --data /data/merged.csv     # on the bus
+    python3 -m agents.l1.l1_agent --source dataset \
+        --flows results/dataset/merged_dual-fiber/flows.csv --speed 2           # lab recording
 
 Every period, for each path: score the flows with the Random Forest, turn the
 scores into p_attack, smooth it into a risk R(t), choose a level with
-hysteresis, publish RISK. When a path's risk becomes high, also publish one
-EVENT risk_high for R1. L1 suggests; L3/L4 decide and L5 can veto.
+hysteresis, publish RISK. When a path's risk goes above the high threshold, also
+publish EVENT risk_high for R1, then EVENT risk_cleared once it is below the low one.
+R1 can change lambda and the two thresholds for a limited time with PARAMS_UPDATE.
+L1 suggests; L3/L4 decide and L5 can veto.
 """
 import argparse
 import json
@@ -22,6 +26,8 @@ import numpy as np
 from agents.l1 import config
 from agents.l1.messages import MessageBuilder, ValidationError
 from agents.l1.risk import PathRisk, confidence, path_probability
+from common.cost import validate_and_extract_params
+from common.renewal import renewal_due
 
 log = logging.getLogger("L1")
 
@@ -70,11 +76,84 @@ class L1Agent:
         self.settings = settings or config.Settings()
         self.path_ids = list(path_ids or config.PATH_IDS)
         self.source = source
+        self.source_name = getattr(source, "name", type(source).__name__)
         self.model = model
         self.builder = MessageBuilder(self.settings)
         self.paths = {pid: PathRisk(pid, self.settings) for pid in self.path_ids}
         self.last_path_state = {}   # path_id -> payload of the last PATH_STATE from L2
         self.last_event_ms = {}     # path_id -> when risk_high was last sent
+        self.alarm = set()          # paths between "above high" and "below low"
+        self.alerted = set()        # paths with a risk_high not yet cleared
+        self.default_lam = self.settings.lam
+        self.high = self.settings.event_high    # thresholds in force (R1 can change them)
+        self.low = self.settings.event_low
+        self.params_version = 1
+        self.params_expiry_ms = None
+
+    def handle_message(self, message, now_ms=None):
+        if message.get("msg_type") == "PARAMS_UPDATE":
+            self.handle_params_update(message, now_ms)
+        else:
+            self.handle_path_state(message)
+
+    def handle_params_update(self, message, now_ms=None):
+        """Use R1's lambda and thresholds until the ttl expires. True if accepted."""
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        ok, version, _weights, expiry_ms, reason = validate_and_extract_params(
+            message, self.params_version, now_ms=now)
+        payload = message.get("payload") or {}
+        lam, seuils = payload.get("lambda"), payload.get("seuils")
+        if ok and lam is not None and not (isinstance(lam, (int, float)) and 0 < lam <= 1):
+            ok, reason = False, "lambda=%r outside ]0, 1]" % (lam,)
+        high, low = self.settings.event_high, self.settings.event_low
+        if ok and seuils is not None:
+            try:
+                high, low = float(seuils["haut"]), float(seuils["bas"])
+            except (KeyError, TypeError, ValueError):
+                ok, reason = False, "seuils must give haut and bas"
+            else:
+                if not 0 < low < high <= 1:
+                    ok, reason = False, "seuils need 0 < bas < haut <= 1"
+        if not ok:
+            log.warning("rejected PARAMS_UPDATE %s: %s", message.get("msg_id"), reason)
+            return False
+        self.params_version, self.params_expiry_ms = version, expiry_ms
+        self.high, self.low = high, low
+        if lam is not None:
+            self.settings.lam = float(lam)      # shared with every PathRisk
+        return True
+
+    def expire_params(self, now_ms):
+        """Not renewed in time: back to the default values (report 5.4)."""
+        if self.params_expiry_ms is not None and now_ms > self.params_expiry_ms:
+            log.info("params_version=%d expired: back to default values", self.params_version)
+            self.settings.lam = self.default_lam
+            self.high, self.low = self.settings.event_high, self.settings.event_low
+            self.params_version, self.params_expiry_ms = 1, None
+
+    def _risk_events(self, pid, risk_msg, now_ms):
+        """risk_high / risk_cleared of one path (report 5.3 and 5.4)."""
+        risk = self.paths[pid].risk
+        if risk > self.high:
+            self.alarm.add(pid)
+        elif risk < self.low and pid in self.alarm:
+            self.alarm.discard(pid)
+            if pid in self.alerted:
+                self.alerted.discard(pid)
+                return [self.builder.risk_cleared_event(
+                    pid, risk_msg["payload"], self.last_path_state.get(pid), now_ms)]
+        if pid not in self.alarm:
+            return []
+        renewal = pid in self.alerted
+        if renewal:     # send again only if R1's parameters are about to expire
+            if not renewal_due(self.params_expiry_ms, self.last_event_ms.get(pid), now_ms):
+                return []
+            self.last_event_ms[pid] = now_ms
+        elif not self._event_allowed(pid, now_ms):
+            return []
+        self.alerted.add(pid)
+        return [self.builder.risk_high_event(
+            pid, risk_msg["payload"], self.last_path_state.get(pid), now_ms, renewal)]
 
     def handle_path_state(self, message):
         if message.get("msg_type") == "PATH_STATE":
@@ -82,6 +161,7 @@ class L1Agent:
 
     def tick(self, now_ms, elapsed_s):
         """Score the flows of this window and return the messages to publish."""
+        self.expire_params(now_ms)
         windows = self.source.read_all(self.path_ids, elapsed_s, self.settings.period_s)
         # score the flows of all paths in ONE call (each call has a fixed cost)
         present = [pid for pid in self.path_ids
@@ -120,18 +200,19 @@ class L1Agent:
                         family = "flood_udp" if singles.get(17, 0) >= singles.get(6, 0) else "flood_tcp"
 
             path = self.paths[pid]
-            was_high = path.severity == "high"
             path.update(p_attack, now_ms)
+            extra = {"p_attack": round(p_attack, 4), "attack_family": family,
+                     "flows": n, "single_flows": n_single, "level": path.level_name,
+                     "source": self.source_name}
+            truth = flows.attrs.get("ground_truth") if flows is not None else None
+            if truth is not None:
+                extra["ground_truth"] = truth   # known only for replayed data (dashboard)
             try:
                 risk_msg = self.builder.risk(
                     pid, path.risk, confidence(p_attack, n + n_single, self.settings),
-                    path.severity, path.decision, now_ms,
-                    extra={"p_attack": round(p_attack, 4), "attack_family": family,
-                           "flows": n, "single_flows": n_single, "level": path.level_name})
+                    path.severity, path.decision, now_ms, extra=extra)
                 messages.append(risk_msg)
-                if path.severity == "high" and not was_high and self._event_allowed(pid, now_ms):
-                    messages.append(self.builder.risk_high_event(
-                        pid, risk_msg["payload"], self.last_path_state.get(pid), now_ms))
+                messages += self._risk_events(pid, risk_msg, now_ms)
             except ValidationError as error:
                 log.error("message for path %s rejected by the schema: %s", pid, error.message)
         return messages
@@ -161,7 +242,8 @@ def run_forever(agent, duration_s=0, use_bus=True, pub_endpoint=None, sub_endpoi
     if use_bus:
         from common import bus
         pub = bus.make_publisher(pub_endpoint or bus.PUBLISH_ENDPOINT)
-        sub = bus.make_subscriber(["PATH_STATE"], sub_endpoint or bus.SUBSCRIBE_ENDPOINT)
+        sub = bus.make_subscriber(["PATH_STATE", "PARAMS_UPDATE"],
+                                  sub_endpoint or bus.SUBSCRIBE_ENDPOINT)
         time.sleep(0.5)
 
     try:
@@ -189,7 +271,7 @@ def run_forever(agent, duration_s=0, use_bus=True, pub_endpoint=None, sub_endpoi
                 message = bus.receive(sub, 0)
                 if message is None:
                     break
-                agent.handle_path_state(message)
+                agent.handle_message(message)
 
         ticks += 1
         for message in agent.tick(int(time.time() * 1000), ticks * period):
@@ -232,8 +314,16 @@ def log_cost(process, work_times, period):
 
 def main():
     parser = argparse.ArgumentParser(description="L1 agent: security risk of each path")
-    parser.add_argument("--source", choices=["replay", "lab"], default="replay")
+    parser.add_argument("--source", choices=["replay", "dataset", "lab"], default="replay",
+                        help="replay: test flows of merged.csv; dataset: flows recorded in the "
+                             "Mininet lab (build_dataset.py flows.csv); lab: live capture")
     parser.add_argument("--data", default="/data/merged.csv", help="merged.csv (replay source)")
+    parser.add_argument("--flows", default="results/dataset/merged_dual-fiber/flows.csv",
+                        help="lab flows.csv (dataset source)")
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="dataset source: replay speed (2 = twice as fast)")
+    parser.add_argument("--start", type=float, default=0.0,
+                        help="dataset source: start N seconds into the recording")
     parser.add_argument("--model", default=None, help="model file (default agents/l1/model/)")
     parser.add_argument("--attacked-path", type=int, default=1, help="replay: path under attack")
     parser.add_argument("--period", type=float, default=None, help="period in seconds")
@@ -264,6 +354,13 @@ def main():
             from agents.l1.sources import ReplaySource
             log.info("loading replay flows from %s ...", args.data)
             source = ReplaySource(args.data, attacked_path=args.attacked_path)
+        elif args.source == "dataset":
+            from agents.l1.sources import DatasetReplaySource
+            log.info("loading lab flows from %s ...", args.flows)
+            source = DatasetReplaySource(args.flows, speed=args.speed, start_s=args.start)
+            log.info("%d flows, %.0f s of recording (runs: %s), speed x%.1f",
+                     len(source.flows), source.duration, ", ".join(map(str, source.runs)) or "-",
+                     source.speed)
         else:
             from agents.l1.sources import LabSource
             source = LabSource()

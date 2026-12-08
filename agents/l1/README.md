@@ -12,10 +12,10 @@ L3/L4 decide and L5 can veto (report 3.1, 4.1).
 | `config.py` | All parameters in one place (`Settings`): period, lambda, thresholds, 22 features |
 | `risk.py` | Pure logic: flows → `p_attack` → smoothed risk R(t) → level, severity, decision |
 | `messages.py` | Builds `RISK` and `EVENT risk_high`, validates them against `common/schema.json` |
-| `sources.py` | Where flows come from: `ReplaySource` (test flows of merged.csv), `LabSource` (live lab) |
+| `sources.py` | Where flows come from: `ReplaySource` (test flows of merged.csv), `DatasetReplaySource` (flows recorded in the Mininet lab, with ground truth), `LabSource` (live lab) |
 | `flows.py` | Live extractor: raw capture of a switch port -> flows -> the 22 CICFlowMeter features |
 | `watch_flows.py` | Shows the live flows of each path (no model, no bus); can save them to CSV |
-| `lab_traffic.py` | Normal QUIC traffic and attacks (UDP flood, SYN flood, scan) inside the lab |
+| `lab_traffic.py` | Normal QUIC traffic and attacks (UDP flood, SYN flood, scan) inside the lab; `plan` = demo loop used by `run_demo --l1 lab --traffic` |
 | `l1_agent.py` | The agent: one tick per period, ZeroMQ publish/subscribe, cost measurement |
 | `train.py` | Trains the calibrated Random Forest inside the container |
 | `tests/test_l1.py` | 18 tests, no Mininet, no model file needed |
@@ -32,7 +32,8 @@ L3/L4 decide and L5 can veto (report 3.1, 4.1).
    abandon at 0.80 (back below 0.60).
 5. **Message** `RISK`: `risk`, `confidence`, `severity` (low < 0.3 ≤ medium < 0.6 ≤ high),
    `decision` (keep → `normal`, degrade and standby → `degrade`, abandon → `remove`),
-   plus L1 details `p_attack`, `attack_family`, `flows`, `level`.
+   plus L1 details `p_attack`, `attack_family`, `flows`, `single_flows`, `level`, `source`
+   (`replay` / `dataset` / `lab`) and, for replayed data only, `ground_truth` (used by the dashboard).
 
 Values chosen by the sensitivity study: λ = 0.5 detects a strong flood within 1 s, removes
 the path after about 3 s, and an isolated false alarm only degrades the path for ~3 s.
@@ -46,7 +47,32 @@ python3 -m agents.l1.l1_agent --data /data/merged.csv --no-bus --duration 20   #
 python3 -m tools.bus_proxy                                            # the bus (once)
 python3 -m tools.bus_monitor --validate                               # watch it
 python3 -m agents.l1.l1_agent --data /data/merged.csv                 # replay, on the bus
+python3 -m agents.l1.l1_agent --source dataset \
+    --flows results/dataset/merged_dual-fiber/flows.csv --speed 2      # lab recording, on the bus
 ```
+
+### With all the other agents (one command)
+
+`tools/run_demo.py` starts the real L1 by default (`--l1 auto`), next to L2–L6, the bus and the
+dashboard; see [agents/README.md](../README.md#which-l1-runs---l1). Use the `mpquic-lab:l1` image.
+
+```bash
+python3 -m tools.run_demo --no-mininet --l1 dataset --speed 2      # no Mininet needed
+python3 -m tools.run_demo --scenario dual-fiber --l1 replay         # merged.csv on /data
+python3 -m tools.run_demo --scenario dual-fiber --l1 lab --traffic  # live capture + attacks
+```
+
+### Model on lab flows (measured, `dual-fiber_attack_s1`, 11 543 flows)
+
+| Flows | Scored as attack (score >= 0.5) |
+|---|---|
+| BENIGN (3 464) | 39 % (1 363, nearly all TCP ACK-only flows, 0 payload bytes) |
+| DoS-UDP (80) | 100 % |
+| PortScan (7 999) | 0 % |
+
+So on lab traffic L1 sees a "flood_tcp" on both paths all the time and both paths end in `abandon`.
+This is the model, not the integration: the dashboard shows it (truth vs alarm). Next step: retrain
+with the lab flows (`results/dataset/*/flows.csv` have the same 22 features), or filter ACK-only flows.
 
 The replay source attacks path 1 (UDP flood) from 15 s to 30 s, then sends a 1 s burst
 at 45 s (false-positive test), and repeats every 60 s. Path 0 stays normal.
@@ -58,7 +84,7 @@ at 45 s (false-positive test), and repeats every 60 s. Path 0 stays normal.
 2. **Severity thresholds** 0.30 / 0.60 (annex B: risk 0.62 is `high`).
 3. **Extra payload fields** (`p_attack`, `attack_family`, `flows`, `level`) are allowed by the
    schema (no `additionalProperties: false`). Remove them if the team prefers.
-4. **EVENT risk_high**: once when severity becomes high, never twice within 5 s for a path.
+4. **EVENT risk_high / risk_cleared**: `risk_high` when the risk goes above 0.40, `risk_cleared` when it is back below 0.25 (report 5.3). R1 can change both thresholds and lambda for a limited time; `risk_high` is sent again before they expire if the attack lasts. Two new episodes are at least 5 s apart.
 
 ## Live mode (LabSource)
 
@@ -117,7 +143,9 @@ python3 -m agents.l1.lab_traffic udpflood --path 0 --duration 20
 
 | Link | Direction | Topic(s) | Status |
 |---|---|---|---|
-| Traffic source -> L1 | Input | `ReplaySource` / `LabSource` | **Simulated** (`merged.csv` replay) or **real** (`LabSource` packet capture in Mininet) |
+| Traffic source -> L1 | Input | `ReplaySource` / `DatasetReplaySource` / `LabSource` | `merged.csv` replay, **lab recording** replay, or **live** packet capture in Mininet |
 | L2 -> L1 | Input | `PATH_STATE` | **Real** (`agents/l2`) |
-| L1 -> L2, L3, L4, L5 | Output | `RISK`, `EVENT risk_high` | **Real** (`agents/l2`, `agents/l3`, `agents/l4`, `agents/l5` subscribe); `tools/fake_inputs.py --mode l1` provides a scripted fallback without the trained model |
-| L1 -> R1 | Output | `EVENT risk_high` | **Not implemented yet** (no R1 agent yet) |
+| L1 -> L2, L3, L4, L5 | Output | `RISK`, `EVENT risk_high` | **Real**, started by `tools/run_demo.py` (default `--l1 auto`); `tools/fake_inputs.py --mode l1` is only the fallback without model/data |
+| L1 -> dashboard | Output | `RISK` (+ extras), `EVENT` | **Real** (`tools/dashboard.py`, tab "L1 Security") |
+| L1 -> R1 | Output | `EVENT risk_high`, `risk_cleared` | **Real** (`agents/r1`) |
+| R1 -> L1 | Input | `PARAMS_UPDATE` | **Real** (uses `lambda` and `seuils` until they expire) |

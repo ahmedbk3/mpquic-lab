@@ -23,6 +23,7 @@ from agents.l3.scheduler import (
     apply_path_state,
     apply_risk,
     apply_verdict,
+    expire_params,
     record_proposal,
     step,
 )
@@ -79,6 +80,7 @@ class L3Agent:
     def tick(self, now_ms: Optional[int] = None) -> List[dict]:
         """Run one decision step and return [PROPOSAL] (+ EVENT no_path if triggered)."""
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        self.state = expire_params(self.state, self.settings, now)
         res = step(self.state, self.settings, now_ms=now)
         self.state = res.next_state
 
